@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Квадрикс — разметка планов</title>
+<style>
+*{box-sizing:border-box;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html,body{margin:0;height:100%;overflow:hidden;font:16px -apple-system,Helvetica,Arial,sans-serif;background:#222;color:#eee;overscroll-behavior:none}
+#app{display:flex;height:100%}
+#side{width:300px;flex:none;overflow-y:auto;background:#2d2d2d;padding:8px;padding-bottom:40px}
+#main{flex:1;position:relative;touch-action:none}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+button,select,label.btn{font-size:17px;min-height:48px;border-radius:10px;border:1px solid #555;background:#3a3a3a;color:#fff;padding:6px 10px;margin:3px 0;width:100%;display:block;text-align:center}
+button.on{background:#0a84ff;border-color:#0a84ff}
+button.warn{background:#7a2a2a}
+button.ok{background:#1f6f3a}
+button:disabled{opacity:.4}
+.row{display:flex;gap:6px}.row>*{flex:1}
+h3{margin:12px 0 4px;font-size:14px;color:#aaa;text-transform:uppercase}
+textarea{width:100%;font-size:17px;min-height:60px;border-radius:8px;padding:6px;-webkit-user-select:text;user-select:text}
+.lab{font-weight:bold}
+#status{position:absolute;left:8px;top:8px;background:rgba(0,0,0,.65);padding:6px 10px;border-radius:8px;font-size:15px;pointer-events:none;max-width:70%}
+#msg{position:absolute;left:50%;bottom:20px;transform:translateX(-50%);background:#0a84ff;padding:10px 16px;border-radius:10px;display:none;font-size:16px;z-index:5}
+.chk{display:flex;align-items:center;gap:10px;min-height:48px;font-size:17px}
+.chk input{width:28px;height:28px}
+#help{font-size:13px;color:#bbb;line-height:1.4}
+</style></head><body>
+<div id="app">
+<div id="side">
+ <label class="btn ok" for="fi">📂 Открыть файлы / архив</label>
+ <input id="fi" type="file" multiple accept=".json,.jpg,.jpeg,.png,.zip,image/*,application/json,application/zip" style="display:none">
+ <select id="plan"></select>
+ <div class="row"><button id="prev">◀ Пред.</button><button id="next">След. ▶</button></div>
+ <h3>Режим</h3>
+ <button id="mSel" class="on">✋ Выбор и правка</button>
+ <button id="mPoly">⬠ Многоугольник</button>
+ <button id="mRect">▭ Прямоугольник</button>
+ <button id="finish" style="display:none" class="ok">✔ Замкнуть фигуру</button>
+ <h3>Метка</h3>
+ <div id="labels"></div>
+ <h3>Описание (Description)</h3>
+ <textarea id="desc" placeholder="напр.: кухня 11.9"></textarea>
+ <div class="row"><button id="delV">✖ Вершину</button><button id="delS" class="warn">🗑 Фигуру</button></div>
+ <button id="undo">↶ Отменить</button>
+ <h3>Показывать</h3>
+ <div id="vis"></div>
+ <label class="chk"><input type="checkbox" id="checked"> План проверен (checked_by_human)</label>
+ <h3>Сохранение</h3>
+ <button id="save" class="ok">💾 Сохранить JSON этого плана</button>
+ <button id="zip">🗜 Скачать архив проверенных (zip)</button>
+ <button id="fit">⤢ Весь план на экран</button>
+ <h3>Подсказка</h3>
+ <div id="help">Два пальца — двигать и масштабировать. Один палец по пустому месту — двигать план.
+ Стилус/палец по фигуре — выбрать. Тяните белые точки — двигать вершины; серые точки посередине рёбер — добавить вершину.
+ Многоугольник: ставьте точки, затем нажмите на первую точку или «Замкнуть».
+ Прямоугольник: проведите от угла к углу. Работа сохраняется в браузере автоматически.</div>
+</div>
+<div id="main"><canvas id="cv"></canvas><div id="status">Откройте файлы плана</div><div id="msg"></div></div>
+</div>
+<script>
+"use strict";
+const LABELS=["wall","door","window","room"];
+const COLORS={wall:"#ff3b30",door:"#34c759",window:"#0a84ff",room:"#ffcc00"};
+const RU={wall:"стена",door:"дверь",window:"окно",room:"помещение"};
+const $=id=>document.getElementById(id);
+const cv=$("cv"),ctx=cv.getContext("2d");
+let plans={};      // name -> {json, orig(text), img, imgFile, dirty, undo:[]}
+let imgs={};       // filename -> blob url
+let cur=null,sel=-1,selV=-1,mode="sel",curLabel="wall",draft=null,hidden={};
+let view={s:1,x:0,y:0};
+const LS="kvadrix-annot:";
+function msg(t){const m=$("msg");m.textContent=t;m.style.display="block";clearTimeout(msg.t);msg.t=setTimeout(()=>m.style.display="none",2500)}
+
+/* ---------- Python json.dumps-compatible serializer ---------- */
+function pyStr(s){let o='"';for(const ch of s){const c=ch.codePointAt(0);
+ if(ch=='"')o+='\\"';else if(ch=='\\')o+='\\\\';else if(ch=='\n')o+='\\n';else if(ch=='\r')o+='\\r';else if(ch=='\t')o+='\\t';else if(ch=='\b')o+='\\b';else if(ch=='\f')o+='\\f';
+ else if(c<0x20||c>0x7e){if(c>0xffff){const v=c-0x10000;o+=u4(0xd800+(v>>10))+u4(0xdc00+(v&0x3ff))}else o+=u4(c)}else o+=ch}return o+'"'}
+function u4(c){return "\\u"+c.toString(16).padStart(4,"0")}
+function pyNum(n){if(Number.isInteger(n)&&!Object.is(n,-0))return String(n);let s=String(n);if(s.includes("e")){s=s.replace(/e([+-])(\d)$/,"e$10$2")}return s}
+function py(v){if(v===null)return"null";if(v===true)return"true";if(v===false)return"false";
+ if(typeof v=="number")return pyNum(v);if(typeof v=="string")return pyStr(v);
+ if(Array.isArray(v))return"["+v.map(py).join(", ")+"]";
+ return"{"+Object.keys(v).map(k=>pyStr(k)+": "+py(v[k])).join(", ")+"}"}
+
+/* ---------- Loading files (incl. zip) ---------- */
+$("fi").onchange=async e=>{const fs=[...e.target.files];e.target.value="";let n=0;
+ for(const f of fs){const nm=f.name.toLowerCase();
+  if(nm.endsWith(".zip")){try{const ents=await readZip(await f.arrayBuffer());for(const en of ents)n+=await addFile(en.name,en.data)}catch(err){alert("Не удалось открыть архив: "+err.message)}}
+  else n+=await addFile(f.name,f)}
+ refreshList();if(!cur){const k=Object.keys(plans).sort()[0];if(k)openPlan(k)}else redraw();
+ msg("Загружено файлов: "+n)};
+async function addFile(path,blob){const base=path.split("/").pop();if(!base||base.startsWith("."))return 0;const low=base.toLowerCase();
+ if(/\.(jpe?g|png)$/.test(low)){const b=blob instanceof Blob?blob:new Blob([blob],{type:low.endsWith("png")?"image/png":"image/jpeg"});imgs[base]=URL.createObjectURL(b);
+  for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base&&!p.img)loadImg(p);return 1}
+ if(low.endsWith(".json")&&low!="sources.json"&&low!="raw.json"){const text=blob instanceof Blob?await blob.text():new TextDecoder().decode(blob);
+  let j;try{j=JSON.parse(text)}catch(e){return 0}if(!j||!Array.isArray(j.shapes)||!("imagePath" in j))return 0;
+  const name=base.replace(/\.json$/i,"");const p={name,file:base,orig:text,json:j,img:null,undo:[],dirty:false};
+  const saved=localStorage.getItem(LS+base);
+  if(saved&&saved!==text){try{const sj=JSON.parse(saved);if(confirm("Для "+base+" есть несохранённая в файл работа из прошлого раза. Продолжить с неё?\n(Отмена — открыть исходный файл)")){p.json=sj;p.dirty=true}else localStorage.removeItem(LS+base)}catch(e){}}
+  plans[name]=p;loadImg(p);return 1}return 0}
+function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{p.img=im;if(cur===p){fit();}};im.src=u}
+async function readZip(buf){const dv=new DataView(buf),u8=new Uint8Array(buf);let e=buf.byteLength-22;
+ while(e>=0&&dv.getUint32(e,true)!==0x06054b50)e--;if(e<0)throw new Error("не zip");
+ const cnt=dv.getUint16(e+10,true);let o=dv.getUint32(e+16,true);const out=[];
+ for(let i=0;i<cnt;i++){const meth=dv.getUint16(o+10,true),csz=dv.getUint32(o+20,true),nl=dv.getUint16(o+28,true),xl=dv.getUint16(o+30,true),cl=dv.getUint16(o+32,true),lo=dv.getUint32(o+42,true);
+  const name=new TextDecoder().decode(u8.subarray(o+46,o+46+nl));o+=46+nl+xl+cl;if(name.endsWith("/"))continue;
+  const low=name.toLowerCase();if(!/\.(json|jpe?g|png)$/.test(low))continue;
+  const ds=lo+30+dv.getUint16(lo+26,true)+dv.getUint16(lo+28,true);const raw=u8.slice(ds,ds+csz);let data;
+  if(meth===0)data=raw;else if(meth===8){data=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer())}else continue;
+  out.push({name,data})}return out}
+function refreshList(){const s=$("plan");const ks=Object.keys(plans).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
+ s.innerHTML=ks.map(k=>`<option value="${k}">${plans[k].json.flags&&plans[k].json.flags.checked_by_human?"✅ ":plans[k].dirty?"✏️ ":""}${k}${plans[k].img?"":" (нет картинки)"}</option>`).join("");if(cur)s.value=cur.name}
+$("plan").onchange=e=>openPlan(e.target.value);
+function step(d){const ks=[...$("plan").options].map(o=>o.value);const i=ks.indexOf(cur&&cur.name);const k=ks[i+d];if(k)openPlan(k)}
+$("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
+function openPlan(k){cur=plans[k];sel=-1;selV=-1;draft=null;refreshList();$("checked").checked=!!(cur.json.flags||{}).checked_by_human;fit();ui()}
+
+/* ---------- Geometry helpers ---------- */
+const shapes=()=>cur?cur.json.shapes:[];
+function pts(s){if(s.shape_type==="rectangle"&&s.points.length===2){const[[a,b],[c,d]]=s.points;return[[a,b],[c,b],[c,d],[a,d]]}return s.points}
+function area(s){const p=pts(s);let a=0;for(let i=0;i<p.length;i++){const[x1,y1]=p[i],[x2,y2]=p[(i+1)%p.length];a+=x1*y2-x2*y1}return Math.abs(a)/2}
+function inside(p,x,y){let c=false;for(let i=0,j=p.length-1;i<p.length;j=i++){const[xi,yi]=p[i],[xj,yj]=p[j];if((yi>y)!=(yj>y)&&x<(xj-xi)*(y-yi)/(yj-yi)+xi)c=!c}return c}
+function segD(px,py,[ax,ay],[bx,by]){const dx=bx-ax,dy=by-ay,l=dx*dx+dy*dy;let t=l?((px-ax)*dx+(py-ay)*dy)/l:0;t=Math.max(0,Math.min(1,t));return Math.hypot(px-ax-t*dx,py-ay-t*dy)}
+const toImg=(sx,sy)=>[(sx-view.x)/view.s,(sy-view.y)/view.s];
+const r1=v=>Math.round(v*10)/10;
+function clampPt(x,y){const W=cur.json.imageWidth,H=cur.json.imageHeight;return[r1(Math.max(0,Math.min(W,x))),r1(Math.max(0,Math.min(H,y)))]}
+
+/* ---------- Undo / change tracking ---------- */
+function snap(){cur.undo.push(JSON.stringify(cur.json));if(cur.undo.length>200)cur.undo.shift()}
+function changed(){cur.dirty=true;try{localStorage.setItem(LS+cur.file,JSON.stringify(cur.json))}catch(e){}refreshList();ui();redraw()}
+$("undo").onclick=()=>{if(!cur)return;if(draft){draft=null;redraw();ui();return}const u=cur.undo.pop();if(!u)return msg("Нечего отменять");cur.json=JSON.parse(u);sel=Math.min(sel,shapes().length-1);selV=-1;$("checked").checked=!!(cur.json.flags||{}).checked_by_human;changed()};
+
+/* ---------- UI ---------- */
+$("labels").innerHTML=LABELS.map(l=>`<button data-l="${l}" class="lab" style="border-left:12px solid ${COLORS[l]}">${l} — ${RU[l]}</button>`).join("");
+$("vis").innerHTML='<div class="row">'+LABELS.map(l=>`<button data-v="${l}" class="on" style="font-size:14px;padding:2px">${l}</button>`).join("")+'</div>';
+document.querySelectorAll("[data-l]").forEach(b=>b.onclick=()=>{curLabel=b.dataset.l;if(cur&&sel>=0&&shapes()[sel].label!==curLabel){snap();shapes()[sel].label=curLabel;changed()}ui()});
+document.querySelectorAll("[data-v]").forEach(b=>b.onclick=()=>{const l=b.dataset.v;hidden[l]=!hidden[l];if(sel>=0&&hidden[shapes()[sel].label]){sel=-1}ui();redraw()});
+function setMode(m){mode=m;draft=null;if(m!=="sel"){sel=-1;selV=-1}ui();redraw()}
+$("mSel").onclick=()=>setMode("sel");$("mPoly").onclick=()=>setMode("poly");$("mRect").onclick=()=>setMode("rect");
+$("finish").onclick=()=>finishPoly();
+function ui(){$("mSel").classList.toggle("on",mode==="sel");$("mPoly").classList.toggle("on",mode==="poly");$("mRect").classList.toggle("on",mode==="rect");
+ $("finish").style.display=(mode==="poly"&&draft&&draft.length>=3)?"block":"none";
+ const s=sel>=0?shapes()[sel]:null;if(s)curLabel=s.label;
+ document.querySelectorAll("[data-l]").forEach(b=>b.classList.toggle("on",b.dataset.l===curLabel));
+ document.querySelectorAll("[data-v]").forEach(b=>b.classList.toggle("on",!hidden[b.dataset.v]));
+ const d=$("desc");d.disabled=!s;if(document.activeElement!==d)d.value=s?(s.description||""):"";
+ $("delS").disabled=!s;$("delV").disabled=!(s&&selV>=0&&s.shape_type==="polygon"&&s.points.length>3);
+ let st="Откройте файлы плана";if(cur){const c={};shapes().forEach(x=>c[x.label]=(c[x.label]||0)+1);
+  const pr=((cur.json.kvadrix||{}).printed_areas_m2||[]).length;
+  st=`${cur.file}${cur.dirty?" ✏️":""} · стен ${c.wall||0}, дверей ${c.door||0}, окон ${c.window||0}, помещений ${c.room||0}${pr?" (подписано площадей: "+pr+")":""}`;
+  if(s)st+=` · выбрано: ${s.label}${s.description?" «"+s.description+"»":""}`;if(!cur.img)st+=" · НЕТ КАРТИНКИ: откройте "+cur.json.imagePath}
+ $("status").textContent=st}
+let descSnap=false;
+$("desc").onfocus=()=>{descSnap=false};
+$("desc").oninput=e=>{if(sel<0)return;if(!descSnap){snap();descSnap=true}setDesc(shapes()[sel],e.target.value);cur.dirty=true;try{localStorage.setItem(LS+cur.file,JSON.stringify(cur.json))}catch(e){}ui()};
+$("desc").onblur=()=>{if(cur){refreshList();redraw()}};
+function setDesc(s,v){if("description" in s){s.description=v;return}
+ // insert key in LabelMe order: label, points, group_id, description, shape_type, flags
+ const o={};for(const k of Object.keys(s)){o[k]=s[k];if(k==="group_id")o.description=v}if(!("description" in o))o.description=v;
+ for(const k of Object.keys(s))delete s[k];Object.assign(s,o)}
+$("checked").onchange=e=>{if(!cur)return;snap();cur.json.flags=cur.json.flags||{};cur.json.flags.checked_by_human=e.target.checked;changed()};
+$("delS").onclick=()=>{if(sel<0)return;snap();shapes().splice(sel,1);sel=-1;selV=-1;changed()};
+$("delV").onclick=()=>{const s=shapes()[sel];if(!s||selV<0||s.points.length<=3)return;snap();s.points.splice(selV,1);selV=-1;changed()};
+
+/* ---------- Export ---------- */
+function rawValue(text,key){const i=text.lastIndexOf('"'+key+'": ');if(i<0)return null;let j=i+key.length+4,d=0,inS=false;const st=j;
+ for(;j<text.length;j++){const c=text[j];if(inS){if(c=="\\")j++;else if(c=='"')inS=false;continue}if(c=='"')inS=true;else if(c=="{"||c=="[")d++;else if(c=="}"||c=="]"){d--;if(d===0)return text.slice(st,j+1)}}return null}
+function exportText(p){// keep the untouched "kvadrix" block byte-for-byte (floats like 86.0)
+ const o=p.json;let raw=null;try{raw=rawValue(p.orig,"kvadrix");if(raw&&JSON.stringify(JSON.parse(raw))!==JSON.stringify(o.kvadrix))raw=null}catch(e){raw=null}
+ if(!raw)return py(o);return"{"+Object.keys(o).map(k=>pyStr(k)+": "+(k==="kvadrix"?raw:py(o[k]))).join(", ")+"}"}
+function download(name,blob){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},4000)}
+$("save").onclick=async()=>{if(!cur)return;const t=exportText(cur);const f=new File([t],cur.file,{type:"application/json"});
+ if(!cur.json.flags||!cur.json.flags.checked_by_human)msg("Внимание: не стоит галочка «План проверен»");
+ download(cur.file,f);msg("Сохранено: "+cur.file+" (в «Загрузки»)")};
+$("zip").onclick=()=>{const ps=Object.values(plans).filter(p=>p.json.flags&&p.json.flags.checked_by_human);if(!ps.length)return alert("Нет планов с галочкой «План проверен».");
+ const name=prompt("Имя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве планов: "+ps.length)};
+const CRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+function crc32(u){let c=0xffffffff;for(let i=0;i<u.length;i++)c=CRC[(c^u[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
+function makeZip(files){const parts=[],cen=[];let off=0;const enc=new TextEncoder();
+ for(const f of files){const nm=enc.encode(f.name),crc=crc32(f.data),h=new DataView(new ArrayBuffer(30));
+  h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x800,true);h.setUint32(14,crc,true);h.setUint32(18,f.data.length,true);h.setUint32(22,f.data.length,true);h.setUint16(26,nm.length,true);
+  parts.push(h,nm,f.data);const c=new DataView(new ArrayBuffer(46));c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x800,true);
+  c.setUint32(16,crc,true);c.setUint32(20,f.data.length,true);c.setUint32(24,f.data.length,true);c.setUint16(28,nm.length,true);c.setUint32(42,off,true);cen.push(c,nm);off+=30+nm.length+f.data.length}
+ const cs=cen.reduce((a,b)=>a+b.byteLength,0),e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,cs,true);e.setUint32(16,off,true);
+ return new Blob([...parts,...cen,e],{type:"application/zip"})}
+window.addEventListener("beforeunload",e=>{if(Object.values(plans).some(p=>p.dirty)){e.preventDefault();e.returnValue=""}});
+
+/* ---------- Drawing ---------- */
+function resize(){const r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;cv.width=r.width*d;cv.height=r.height*d;redraw()}
+window.addEventListener("resize",resize);
+function fit(){if(!cur)return;const r=cv.getBoundingClientRect(),W=cur.json.imageWidth,H=cur.json.imageHeight;view.s=Math.min(r.width/W,r.height/H)*0.95;view.x=(r.width-W*view.s)/2;view.y=(r.height-H*view.s)/2;redraw()}
+$("fit").onclick=fit;
+let raf=0;function redraw(){if(!raf)raf=requestAnimationFrame(draw)}
+function draw(){raf=0;const d=window.devicePixelRatio||1;ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,cv.width,cv.height);if(!cur){ui();return}
+ ctx.setTransform(d*view.s,0,0,d*view.s,d*view.x,d*view.y);ctx.imageSmoothingEnabled=view.s<2;
+ if(cur.img)ctx.drawImage(cur.img,0,0);else{ctx.fillStyle="#555";ctx.fillRect(0,0,cur.json.imageWidth,cur.json.imageHeight)}
+ const lw=1.5/view.s;
+ shapes().forEach((s,i)=>{if(hidden[s.label]||i===sel)return;path(pts(s));ctx.fillStyle=COLORS[s.label]+"33";ctx.fill();ctx.strokeStyle=COLORS[s.label];ctx.lineWidth=lw;ctx.stroke()});
+ if(sel>=0){const s=shapes()[sel],p=pts(s);path(p);ctx.fillStyle=COLORS[s.label]+"55";ctx.fill();ctx.strokeStyle="#fff";ctx.lineWidth=3/view.s;ctx.stroke();ctx.strokeStyle=COLORS[s.label];ctx.lineWidth=lw;ctx.stroke();
+  const R=9/view.s;if(s.shape_type==="polygon")for(let i=0;i<p.length;i++){const q=p[(i+1)%p.length];dot((p[i][0]+q[0])/2,(p[i][1]+q[1])/2,R*0.7,"#999")}
+  p.forEach((q,i)=>dot(q[0],q[1],R,i===selV?"#ff2d55":"#fff"))}
+ if(draft){ctx.beginPath();draft.forEach((q,i)=>i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]));if(mode==="rect"&&draft.length===2){path(pts({shape_type:"rectangle",points:draft}))}
+  ctx.strokeStyle=COLORS[curLabel];ctx.lineWidth=2.5/view.s;ctx.stroke();draft.forEach((q,i)=>dot(q[0],q[1],(i===0?11:7)/view.s,i===0?"#ff2d55":"#fff"))}
+ ui()}
+function path(p){ctx.beginPath();p.forEach((q,i)=>i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]));ctx.closePath()}
+function dot(x,y,r,c){ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fillStyle=c;ctx.fill();ctx.lineWidth=1.5/view.s;ctx.strokeStyle="#000";ctx.stroke()}
+
+/* ---------- Pointer input ---------- */
+const P=new Map();let gesture=null,penSeen=false,act=null;
+function sp(e){const r=cv.getBoundingClientRect();return[e.clientX-r.left,e.clientY-r.top]}
+cv.addEventListener("pointerdown",e=>{e.preventDefault();try{cv.setPointerCapture(e.pointerId)}catch(_){}if(e.pointerType==="pen")penSeen=true;
+ P.set(e.pointerId,{p:sp(e),type:e.pointerType});
+ if(P.size===2){act=cancelAct();startGesture();return}if(P.size>2||!cur)return;
+ const[sx,sy]=sp(e),[ix,iy]=toImg(sx,sy);
+ // with Apple Pencil in use, a single finger only pans (palm rejection)
+ if(e.pointerType==="touch"&&penSeen){act={k:"pan",l:[sx,sy]};return}
+ const tol=22/view.s;
+ if(mode==="poly"){act={k:"tap",s:[sx,sy],ix,iy};return}
+ if(mode==="rect"){act={k:"rect",a:clampPt(ix,iy)};draft=[act.a,act.a];redraw();return}
+ // select mode
+ if(sel>=0){const s=shapes()[sel],p=pts(s);
+  for(let i=0;i<p.length;i++)if(Math.hypot(p[i][0]-ix,p[i][1]-iy)<tol){selV=i;act={k:"vert",i,snapDone:false};redraw();return}
+  if(s.shape_type==="polygon")for(let i=0;i<p.length;i++){const q=p[(i+1)%p.length];if(Math.hypot((p[i][0]+q[0])/2-ix,(p[i][1]+q[1])/2-iy)<tol*0.8){snap();s.points.splice(i+1,0,clampPt(ix,iy));selV=i+1;act={k:"vert",i:i+1,snapDone:true};changed();return}}
+  if(inside(p,ix,iy)){act={k:"move",l:[ix,iy],snapDone:false,s:[sx,sy],moved:false};return}}
+ act={k:"pick",s:[sx,sy],l:[sx,sy],ix,iy,moved:false}});
+cv.addEventListener("pointermove",e=>{if(!P.has(e.pointerId))return;e.preventDefault();P.get(e.pointerId).p=sp(e);
+ if(gesture){doGesture();return}if(!act)return;const[sx,sy]=sp(e),[ix,iy]=toImg(sx,sy);
+ if(act.k==="pan"||act.k==="pick"){if(act.k==="pick"&&Math.hypot(sx-act.s[0],sy-act.s[1])<8)return;act.moved=true;view.x+=sx-act.l[0];view.y+=sy-act.l[1];act.l=[sx,sy];redraw()}
+ else if(act.k==="rect"){draft=[act.a,clampPt(ix,iy)];redraw()}
+ else if(act.k==="vert"){if(!act.snapDone){snap();act.snapDone=true}const s=shapes()[sel];const q=clampPt(ix,iy);
+  if(s.shape_type==="rectangle"){const p=pts(s);p[act.i]=q;const o=p[(act.i+2)%4];s.points=[[Math.min(q[0],o[0]),Math.min(q[1],o[1])],[Math.max(q[0],o[0]),Math.max(q[1],o[1])]]
+   ;const ni=(q[0]<=o[0]?(q[1]<=o[1]?0:3):(q[1]<=o[1]?1:2));act.i=ni;selV=ni}else s.points[act.i]=q;cur.dirty=true;redraw()}
+ else if(act.k==="move"){if(!act.moved&&Math.hypot(sx-act.s[0],sy-act.s[1])<8)return;if(!act.snapDone){snap();act.snapDone=true}act.moved=true;const dx=ix-act.l[0],dy=iy-act.l[1];act.l=[ix,iy];
+  const s=shapes()[sel];s.points=s.points.map(([x,y])=>[x+dx,y+dy]);cur.dirty=true;redraw()}});
+function up(e){if(!P.has(e.pointerId))return;P.delete(e.pointerId);if(gesture){if(P.size<2)gesture=null;act=null;return}
+ const a=act;act=null;if(!a||!cur)return;
+ if(a.k==="tap"){const tol=22/view.s;if(draft&&draft.length>=3&&Math.hypot(draft[0][0]-a.ix,draft[0][1]-a.iy)<tol){finishPoly();return}
+  draft=draft||[];draft.push(clampPt(a.ix,a.iy));redraw();ui()}
+ else if(a.k==="rect"){const[p,q]=draft;draft=null;if(Math.abs(p[0]-q[0])<2||Math.abs(p[1]-q[1])<2){redraw();return msg("Слишком маленький прямоугольник")}
+  addShape("rectangle",[[Math.min(p[0],q[0]),Math.min(p[1],q[1])],[Math.max(p[0],q[0]),Math.max(p[1],q[1])]])}
+ else if(a.k==="pick"&&!a.moved)pick(a.ix,a.iy);
+ else if(a.k==="move"&&!a.moved){const[ix,iy]=toImg(a.s[0],a.s[1]);pick(ix,iy)}
+ else if(a.k==="vert"||a.k==="move"){if(a.k==="move"){const s=shapes()[sel];s.points=s.points.map(([x,y])=>[r1(x),r1(y)])}if(a.snapDone)changed();}}
+cv.addEventListener("pointerup",up);cv.addEventListener("pointercancel",up);
+function cancelAct(){if(act&&act.k==="rect"){draft=null}if(act&&(act.k==="vert"||act.k==="move")&&act.snapDone){changed()}return null}
+function pick(ix,iy){const tol=10/view.s;let best=-1,ba=Infinity;shapes().forEach((s,i)=>{if(hidden[s.label])return;const p=pts(s);
+  let hit=inside(p,ix,iy);if(!hit)for(let k=0;k<p.length;k++)if(segD(ix,iy,p[k],p[(k+1)%p.length])<tol){hit=true;break}
+  if(hit){const a=area(s);if(a<ba){ba=a;best=i}}});sel=best;selV=-1;$("desc").blur();ui();redraw()}
+function addShape(type,points){snap();shapes().push({label:curLabel,points,group_id:null,description:"",shape_type:type,flags:{}});
+ sel=-1;draft=null;changed();msg("Добавлено: "+curLabel)}
+function finishPoly(){if(!draft||draft.length<3)return;const p=draft;draft=null;addShape("polygon",p)}
+function startGesture(){const[a,b]=[...P.values()].map(v=>v.p);gesture={a,b,v:{...view}}}
+function doGesture(){const[a,b]=[...P.values()].map(v=>v.p);const g=gesture;
+ const d0=Math.hypot(g.a[0]-g.b[0],g.a[1]-g.b[1])||1,d1=Math.hypot(a[0]-b[0],a[1]-b[1]);
+ const m0=[(g.a[0]+g.b[0])/2,(g.a[1]+g.b[1])/2],m1=[(a[0]+b[0])/2,(a[1]+b[1])/2];
+ let s=Math.max(0.05,Math.min(40,g.v.s*d1/d0));const ix=(m0[0]-g.v.x)/g.v.s,iy=(m0[1]-g.v.y)/g.v.s;
+ view.s=s;view.x=m1[0]-ix*s;view.y=m1[1]-iy*s;redraw()}
+cv.addEventListener("wheel",e=>{e.preventDefault();const[sx,sy]=sp(e);if(e.ctrlKey||true){const f=Math.exp(-e.deltaY*0.002);const[ix,iy]=toImg(sx,sy);view.s*=f;view.x=sx-ix*view.s;view.y=sy-iy*view.s;redraw()}},{passive:false});
+document.addEventListener("gesturestart",e=>e.preventDefault());
+document.addEventListener("keydown",e=>{if(document.activeElement===$("desc"))return;if((e.metaKey||e.ctrlKey)&&e.key==="z"){$("undo").click();e.preventDefault()}else if(e.key==="Delete"||e.key==="Backspace")$("delS").click();else if(e.key==="Enter")finishPoly();else if(e.key==="Escape"){draft=null;redraw()}});
+resize();ui();
+// test hook
+window.__kv={get plans(){return plans},get cur(){return cur},get view(){return view},exportText,get sel(){return sel},openPlan};
+</script></body></html>
