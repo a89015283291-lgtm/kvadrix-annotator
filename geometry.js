@@ -398,8 +398,106 @@ function detectMissingRooms(j){
  return out;
 }
 
+/* ---- Room area check: stated area in room description vs. polygon area at the plan's own scale ---- */
+const AREA_ERR=0.30, AREA_WARN=0.15, AREA_MAX=500, PAIR_RATIO=1.5;
+const OUT_LO=0.22, OUT_HI=1.35; // plausible stated/real ratio for balconies, loggias, terraces (БТИ 0.3 / 0.5 / 1)
+const OUTDOOR_RE=/балкон|лоджи|террас|веранд|patio|terrace|balcony|loggia/i;
+const UNIT_RE=/^(?:м\s*[2²]|m\s*[2²]|кв\.?\s*м)/i;
+function parseRoomArea(desc){
+ if(typeof desc!=="string")return null;
+ const d=desc.replace(/\s+/g," ").trim(); if(!d)return null;
+ // "комната 1 (4.8)", "балкон 7 (2.9)": the area is the number in parentheses, the number before is a room index.
+ const par=/\(\s*(\d+(?:[.,]\d+)?)\s*(?:(?:м|m)\s*[2²]|кв\.?\s*м\.?)?\s*\)/i.exec(d);
+ const cands=[];
+ if(par)cands.push({raw:par[1],unit:true,index:false});
+ else{
+  const re=/\d+(?:[.,]\d+)?/g; let m;
+  while((m=re.exec(d))){
+   const before=d.slice(0,m.index), after=d.slice(m.index+m[0].length);
+   if(/[\d.,]$/.test(before))continue;                       // part of a longer token
+   const neg=/[-−]\s*$/.test(before)&&!/[\d)]\s*[-−]\s*$/.test(before);
+   if(/^\s*['’′"]/.test(after)||/['’′"]\s*$/.test(before))continue; // feet/inches: 22'0"
+   if(!neg&&(/[-–xх×\/]\s*$/.test(before)||/^\s*[-–xх×\/]\s*\d/.test(after)))continue; // ranges / dimensions
+   const unit=UNIT_RE.test(after.trim());
+   const idx=/№\s*$/.test(before)||(!/[.,]/.test(m[0])&&+m[0]<=2&&!unit&&/^\s*\(/.test(after));
+   cands.push({raw:(neg?"-":"")+m[0],unit,index:idx});
+  }
+ }
+ if(!cands.length)return null;
+ // Prefer a number with a unit, otherwise the first candidate (later numbers belong to notes).
+ const c=cands.find(x=>x.unit)||cands[0];
+ if(c.index)return null;
+ const dec=/[.,]/.test(c.raw);
+ // A bare integer 1 or 2 without unit or fraction is treated as a room number ("комната 1", "с/у 2"), not an area.
+ if(!dec&&!c.unit&&+c.raw>=1&&+c.raw<=2&&/^\s*(комната|помещение|с\/у|су)\s*[12]\s*\.?\s*$/i.test(d))return null;
+ return {value:parseFloat(c.raw.replace(",",".")),text:c.raw};
+}
+const fmtArea=v=>{const r=Math.round(v*10)/10;return (Number.isInteger(r)?r.toFixed(1):String(r)).replace(".",",")};
+function roomPolys(j){
+ const out=[];
+ if(!j||!Array.isArray(j.shapes))return out;
+ j.shapes.forEach((s,index)=>{
+  if(!s||s.label!=="room"||!Array.isArray(s.points))return;
+  const p=s.points; if(!p.every(q=>Array.isArray(q)&&q.length===2&&q.every(Number.isFinite)))return;
+  let poly;
+  if(s.shape_type==="rectangle"&&p.length===2){const [[a,b],[c,d]]=p;poly=[[a,b],[c,b],[c,d],[a,d]]}
+  else if(p.length>=3)poly=p; else return;
+  const A=Math.abs(polygonArea(poly)); if(!(A>EPS))return;
+  out.push({index,desc:typeof s.description==="string"?s.description:"",poly,A});
+ });
+ return out;
+}
+const medianOf=a=>{const b=[...a].sort((x,y)=>x-y),n=b.length;return n?(n%2?b[(n-1)/2]:(b[n/2-1]+b[n/2])/2):null};
+function bboxOf(poly){const xs=poly.map(q=>q[0]),ys=poly.map(q=>q[1]);return [[Math.min(...xs),Math.min(...ys)],[Math.max(...xs),Math.max(...ys)]]}
+function checkRoomAreas(j){
+ const out=[], rooms=roomPolys(j), items=[];
+ for(const r of rooms){
+  const pa=parseRoomArea(r.desc); if(!pa)continue;
+  const name="«"+r.desc.replace(/\s+/g," ").trim()+"»";
+  const base={shape:r.index,bbox:bboxOf(r.poly),statedM2:pa.value};
+  if(!(pa.value>0)||pa.value>AREA_MAX){
+   out.push({severity:"error",code:"ROOM_AREA_INVALID",...base,message:"Площадь "+name+" указана неверно: "+pa.text+" м². Площадь помещения должна быть больше 0 и не больше "+AREA_MAX+" м². Проверьте цифру на плане."});
+   continue;
+  }
+  items.push({...r,stated:pa.value,outdoor:OUTDOOR_RE.test(r.desc),scale:r.A/pa.value,base,name});
+ }
+ const indoor=items.filter(x=>!x.outdoor);
+ if(indoor.length<2)return out; // no reliable plan scale
+ const scale=medianOf(indoor.map(x=>x.scale));
+ if(!(scale>0))return out;
+ if(indoor.length===2){
+  const [a,b]=indoor, ratio=Math.max(a.scale,b.scale)/Math.min(a.scale,b.scale);
+  if(ratio>PAIR_RATIO+EPS){
+   for(const x of indoor)out.push({severity:"error",code:"ROOM_AREA_MISMATCH",...x.base,expectedM2:null,pairRatio:ratio,
+    message:"Площади "+a.name+" и "+b.name+" не согласуются между собой: на плане всего два помещения с площадью, и их масштаб (пиксели на м²) различается в "+fmtArea(ratio)+" раза. Проверьте цифры площадей и контуры этих помещений."});
+  }
+  // outdoors are compared with the pair only if the pair agrees
+  if(ratio>PAIR_RATIO+EPS)return out;
+ }
+ for(const x of items){
+  if(indoor.length===2&&!x.outdoor)continue; // two indoor rooms: judged by the pair rule above
+  const expected=x.A/scale, ratio=x.stated/expected;
+  let dev=Math.abs(ratio-1), coef=1;
+  if(x.outdoor){
+   // Balconies/loggias/terraces may be written with a БТИ reduction coefficient: on real plans the stated
+   // area is 1.0 (V, G, W), ~0.5 (Q, R) or ~0.4-0.6 (T, M) of the drawn contour. Any ratio in [0.22, 1.35] is accepted.
+   if(ratio>=OUT_LO&&ratio<=OUT_HI)continue;
+   for(const k of [0.5,0.3]){const dk=Math.abs(ratio/k-1);if(dk<dev){dev=dk;coef=k}}
+  }
+  const expText=coef===1?fmtArea(expected)+" м²":fmtArea(expected)+" м² (или около "+fmtArea(expected*coef)+" м² с понижающим коэффициентом "+String(coef).replace(".",",")+")";
+  if(dev>AREA_ERR+EPS){
+   out.push({severity:"error",code:"ROOM_AREA_MISMATCH",...x.base,expectedM2:expected*coef,deviation:dev,
+    message:"Площадь "+x.name+" сильно расходится с размером контура (ожидается около "+expText+"). Проверьте цифру на плане."});
+  }else if(dev>AREA_WARN+EPS){
+   out.push({severity:"warning",code:"ROOM_AREA_MISMATCH",...x.base,expectedM2:expected*coef,deviation:dev,
+    message:"Площадь "+x.name+" заметно расходится с размером контура (ожидается около "+expText+", отклонение "+Math.round(dev*100)+"%). Сверьте цифру и контур с планом."});
+  }
+ }
+ return out;
+}
+
 function check(j){let rep;try{rep=run(j)}catch(e){rep={issues:[{severity:"error",code:"INTERNAL",message:"Проверка не смогла обработать файл: "+e.message}]}}
- const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues)).concat(detectMissingRooms(j));
+ const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues)).concat(detectMissingRooms(j),checkRoomAreas(j));
  c.errors=c.issues.filter(x=>x.severity==="error").length;c.warnings=c.issues.filter(x=>x.severity==="warning").length;c.review=c.issues.filter(x=>x.severity==="review").length;
  const order={error:0,warning:1,review:2};c.issues=c.issues.map((x,i)=>[x,i]).sort((a,b)=>(order[a[0].severity]-order[b[0].severity])||(a[1]-b[1])).map(x=>x[0]);
  c.status=c.errors?"error":c.warnings?"warning":c.review?"review":"ok";return c}
@@ -418,5 +516,5 @@ function approvalContent(j){
 function fnv(str,seed){let h=seed>>>0;for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);h^=c&255;h=Math.imul(h,16777619)>>>0;h^=c>>>8;h=Math.imul(h,16777619)>>>0}return h>>>0}
 function fingerprint(j){const s=approvalContent(j);return fnv(s,0x811c9dc5).toString(16).padStart(8,"0")+fnv(s,0x01000193^0x811c9dc5).toString(16).padStart(8,"0")}
 
-return {run,validate,doorAxis,nearest,inside,segment,check,classify,detectMissingRooms,fingerprint,TOL,WARN_MAX};
+return {run,validate,doorAxis,nearest,inside,segment,check,classify,detectMissingRooms,checkRoomAreas,parseRoomArea,fingerprint,TOL,WARN_MAX};
 });
