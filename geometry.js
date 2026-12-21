@@ -284,8 +284,122 @@ function classify(rep){
  issues.sort((a,b)=>order[a.severity]-order[b.severity]);
  return {status:errors?"error":warnings?"warning":review?"review":"ok",errors,warnings,review,issues,tolerancePx:TOL,warnMaxPx:WARN_MAX};
 }
+
+/* ---- Missing enclosed rooms detector ----
+   Rasterizes annotated walls, doors, and windows as barriers (dilated by ~3 px so 1-2 px tolerances
+   do not leak), flood-fills the exterior from the image border, and finds enclosed interior cavities
+   not covered by any room polygon. Catches deleted/unannotated rooms (e.g. a deleted 4.4 m² bathroom)
+   without false positives on clean plans or tiny technical shafts. */
+function _fillPolyGrid(grid,gw,gh,poly,val,scale){
+ let minY=Infinity,maxY=-Infinity;
+ const pts=poly.map(q=>[q[0]*scale,q[1]*scale]);
+ for(const q of pts){if(q[1]<minY)minY=q[1];if(q[1]>maxY)maxY=q[1]}
+ const y0=Math.max(0,Math.floor(minY)),y1=Math.min(gh-1,Math.ceil(maxY));
+ for(let y=y0;y<=y1;y++){
+  const cy=y+0.5,xs=[];
+  for(let i=0,k=pts.length-1;i<pts.length;k=i++){
+   const xi=pts[i][0],yi=pts[i][1],xk=pts[k][0],yk=pts[k][1];
+   if((yi>cy)!==(yk>cy))xs.push(xi+(cy-yi)*(xk-xi)/(yk-yi));
+  }
+  xs.sort((a,b)=>a-b);
+  for(let m=0;m+1<xs.length;m+=2){
+   const x0=Math.max(0,Math.floor(xs[m])),x1=Math.min(gw-1,Math.ceil(xs[m+1]));
+   const row=y*gw;for(let x=x0;x<=x1;x++)grid[row+x]|=val;
+  }
+ }
+}
+function _dilateGrid(grid,gw,gh,bit,outBit,r){
+ const tmp=new Uint8Array(gw*gh);
+ for(let y=0;y<gh;y++){const row=y*gw;for(let x=0;x<gw;x++)if(grid[row+x]&bit){
+  const x0=Math.max(0,x-r),x1=Math.min(gw-1,x+r);for(let xx=x0;xx<=x1;xx++)tmp[row+xx]=1;
+ }}
+ for(let y=0;y<gh;y++)for(let x=0;x<gw;x++)if(tmp[y*gw+x]){
+  const y0=Math.max(0,y-r),y1=Math.min(gh-1,y+r);for(let yy=y0;yy<=y1;yy++)grid[yy*gw+x]|=outBit;
+ }
+}
+function detectMissingRooms(j){
+ if(!j||!Array.isArray(j.shapes))return [];
+ const shapes=j.shapes.filter(s=>s&&["wall","door","window","room"].includes(s.label)&&Array.isArray(s.points)&&s.points.length>=2);
+ const hasRooms=shapes.some(s=>s.label==="room");
+ const hasWalls=shapes.some(s=>s.label==="wall");
+ if(!hasRooms||!hasWalls)return [];
+ let maxX=j.imageWidth>0?j.imageWidth:0, maxY=j.imageHeight>0?j.imageHeight:0;
+ for(const s of shapes)for(const q of polyOf(s))if(Array.isArray(q)&&q.length===2&&Number.isFinite(q[0])&&Number.isFinite(q[1])){if(q[0]>maxX)maxX=q[0];if(q[1]>maxY)maxY=q[1]}
+ if(maxX<10||maxY<10)return [];
+ const cell=Math.max(2,Math.ceil(Math.max(maxX,maxY)/480));
+ const scale=1/cell;
+ const gw=Math.ceil(maxX*scale)+2, gh=Math.ceil(maxY*scale)+2;
+ const grid=new Uint8Array(gw*gh);
+ // Bits: 1=barrier, 2=dilated barrier, 4=room, 8=door, 16=outside, 32=visited, 64=near door
+ for(const s of shapes){
+  let raw;try{raw=polyOf(s)}catch(e){continue}
+  if(!Array.isArray(raw)||raw.length<3||!raw.every(q=>Array.isArray(q)&&q.length===2&&Number.isFinite(q[0])&&Number.isFinite(q[1])))continue;
+  const p=raw.map(q=>[q[0]+cell,q[1]+cell]);
+  if(s.label==="wall"||s.label==="door"||s.label==="window"){
+   _fillPolyGrid(grid,gw,gh,p,1,scale);
+   if(s.label==="door")_fillPolyGrid(grid,gw,gh,p,8,scale);
+  }else if(s.label==="room"){
+   _fillPolyGrid(grid,gw,gh,p,4,scale);
+  }
+ }
+ let totalRoomPx2=0;
+ for(let i=0;i<grid.length;i++)if(grid[i]&4)totalRoomPx2+=cell*cell;
+ if(totalRoomPx2<=0)return [];
+ _dilateGrid(grid,gw,gh,1,2,Math.max(1,Math.round(3/cell)));
+ _dilateGrid(grid,gw,gh,8,64,Math.max(2,Math.round(8/cell)));
+ const q=new Int32Array(gw*gh);let qh=0,qt=0;
+ const push=idx=>{grid[idx]|=16;q[qt++]=idx};
+ for(let x=0;x<gw;x++){if(!(grid[x]&2))push(x);const b=(gh-1)*gw+x;if(!(grid[b]&2))push(b)}
+ for(let y=0;y<gh;y++){const l=y*gw;if(!(grid[l]&2)&&!(grid[l]&16))push(l);const r=y*gw+gw-1;if(!(grid[r]&2)&&!(grid[r]&16))push(r)}
+ while(qh<qt){
+  const idx=q[qh++],x=idx%gw,y=(idx-x)/gw;
+  if(x>0&&!(grid[idx-1]&18))push(idx-1);
+  if(x+1<gw&&!(grid[idx+1]&18))push(idx+1);
+  if(y>0&&!(grid[idx-gw]&18))push(idx-gw);
+  if(y+1<gh&&!(grid[idx+gw]&18))push(idx+gw);
+ }
+ const out=[];
+ for(let i=0;i<grid.length;i++){
+  if(grid[i]&(2|4|16|32))continue;
+  qh=0;qt=0;grid[i]|=32;q[qt++]=i;
+  let sx=0,sy=0,minX=gw,mx=0,minY=gh,my=0,dt=0;
+  while(qh<qt){
+   const idx=q[qh++],x=idx%gw,y=(idx-x)/gw;
+   sx+=x;sy+=y;
+   if(x<minX)minX=x;if(x>mx)mx=x;
+   if(y<minY)minY=y;if(y>my)my=y;
+   if(grid[idx]&64)dt++;
+   if(x>0&&!(grid[idx-1]&54)){grid[idx-1]|=32;q[qt++]=idx-1}
+   if(x+1<gw&&!(grid[idx+1]&54)){grid[idx+1]|=32;q[qt++]=idx+1}
+   if(y>0&&!(grid[idx-gw]&54)){grid[idx-gw]|=32;q[qt++]=idx-gw}
+   if(y+1<gh&&!(grid[idx+gw]&54)){grid[idx+gw]|=32;q[qt++]=idx+gw}
+  }
+  const areaPx2=qt*cell*cell, bw=(mx-minX+1)*cell, bh=(my-minY+1)*cell;
+  const frac=areaPx2/totalRoomPx2;
+  const touchesDoor=dt>0;
+  const isMissing=(touchesDoor&&areaPx2>=1200&&frac>=0.008&&Math.min(bw,bh)>=24)||(areaPx2>=1500&&frac>=0.020&&Math.min(bw,bh)>=28);
+  if(isMissing){
+   const cx=Math.round((sx/qt)*cell-cell), cy=Math.round((sy/qt)*cell-cell);
+   const pct=Math.round(frac*1000)/10;
+   const x0=Math.max(0,minX*cell-cell), y0=Math.max(0,minY*cell-cell), x1=Math.min(maxX,(mx+1)*cell-cell), y1=Math.min(maxY,(my+1)*cell-cell);
+   out.push({
+    severity:"error",
+    code:"MISSING_ROOM",
+    point:[cx,cy],
+    bbox:[[x0,y0],[x1,y1]],
+    areaPx2,
+    areaFrac:pct,
+    touchesDoor,
+    message:"Не размечено замкнутое помещение (площадь ~"+pct+"% от размеченных комнат"+(touchesDoor?", к нему ведёт дверь":"")+"). Обведите помещение или проверьте границы стен."
+   });
+  }
+ }
+ out.sort((a,b)=>b.areaPx2-a.areaPx2);
+ return out;
+}
+
 function check(j){let rep;try{rep=run(j)}catch(e){rep={issues:[{severity:"error",code:"INTERNAL",message:"Проверка не смогла обработать файл: "+e.message}]}}
- const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues));
+ const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues)).concat(detectMissingRooms(j));
  c.errors=c.issues.filter(x=>x.severity==="error").length;c.warnings=c.issues.filter(x=>x.severity==="warning").length;c.review=c.issues.filter(x=>x.severity==="review").length;
  const order={error:0,warning:1,review:2};c.issues=c.issues.map((x,i)=>[x,i]).sort((a,b)=>(order[a[0].severity]-order[b[0].severity])||(a[1]-b[1])).map(x=>x[0]);
  c.status=c.errors?"error":c.warnings?"warning":c.review?"review":"ok";return c}
@@ -304,5 +418,5 @@ function approvalContent(j){
 function fnv(str,seed){let h=seed>>>0;for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);h^=c&255;h=Math.imul(h,16777619)>>>0;h^=c>>>8;h=Math.imul(h,16777619)>>>0}return h>>>0}
 function fingerprint(j){const s=approvalContent(j);return fnv(s,0x811c9dc5).toString(16).padStart(8,"0")+fnv(s,0x01000193^0x811c9dc5).toString(16).padStart(8,"0")}
 
-return {run,validate,doorAxis,nearest,inside,segment,check,classify,fingerprint,TOL,WARN_MAX};
+return {run,validate,doorAxis,nearest,inside,segment,check,classify,detectMissingRooms,fingerprint,TOL,WARN_MAX};
 });

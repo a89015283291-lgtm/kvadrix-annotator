@@ -106,15 +106,18 @@ function py(v){if(v===null)return"null";if(v===true)return"true";if(v===false)re
  return"{"+Object.keys(v).map(k=>pyStr(k)+": "+py(v[k])).join(", ")+"}"}
 
 /* ---------- Loading files (incl. zip) ---------- */
-$("fi").onchange=async e=>{const fs=[...e.target.files];e.target.value="";let n=0;
+$("fi").onchange=async e=>{const fs=[...e.target.files];e.target.value="";const prevName=cur?cur.name:null;let n=0;
  for(const f of fs){const nm=f.name.toLowerCase();
   if(nm.endsWith(".zip")){try{const ents=await readZip(await f.arrayBuffer());for(const en of ents)n+=await addFile(en.name,en.data)}catch(err){alert("Не удалось открыть архив: "+err.message)}}
   else n+=await addFile(f.name,f)}
- refreshList();if(!cur){const k=Object.keys(plans).sort()[0];if(k)openPlan(k)}else redraw();
+ refreshList();
+ if(prevName&&plans[prevName])openPlan(prevName);
+ else if(!cur){const k=Object.keys(plans).sort()[0];if(k)openPlan(k)}
+ else redraw();
  msg("Загружено файлов: "+n)};
 async function addFile(path,blob){const base=path.split("/").pop();if(!base||base.startsWith("."))return 0;const low=base.toLowerCase();
- if(/\.(jpe?g|png)$/.test(low)){const b=blob instanceof Blob?blob:new Blob([blob],{type:low.endsWith("png")?"image/png":"image/jpeg"});imgs[base]=URL.createObjectURL(b);
-  for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base&&!p.img)loadImg(p);return 1}
+ if(/\.(jpe?g|png)$/.test(low)){const b=blob instanceof Blob?blob:new Blob([blob],{type:low.endsWith("png")?"image/png":"image/jpeg"});if(imgs[base])try{URL.revokeObjectURL(imgs[base])}catch(_){}imgs[base]=URL.createObjectURL(b);
+  for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base){p.img=null;p.pix=null;loadImg(p)}return 1}
  if(low.endsWith(".json")&&low!="sources.json"&&low!="raw.json"){const text=blob instanceof Blob?await blob.text():new TextDecoder().decode(blob);
   let j;try{j=JSON.parse(text)}catch(e){return 0}if(!j||!Array.isArray(j.shapes)||!("imagePath" in j))return 0;
   const name=base.replace(/\.json$/i,"");const p={name,file:base,orig:text,json:j,img:null,undo:[],dirty:false,fileJson:j};
@@ -263,10 +266,12 @@ $("zip").onclick=()=>{const {ok,bad}=verifiedGate();
  if(bad.length)alert("Архив проверенных не сохранён, потому что эти планы не прошли проверку:\n\n"+bad.join("\n")+"\n\nИсправьте ошибки или снимите с них галочку. Чтобы ничего не потерять, можно скачать «Черновик ZIP».");
  if(bad.length)return;
  if(!ok.length)return alert("Нет планов с галочкой «План проверен».");
- const name=prompt("Имя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ok.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве проверенных планов: "+ok.length)};
+ const list=ok.map(p=>p.file).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true})).join(", ");
+ const name=prompt("В архив проверенных войдут ("+ok.length+"): "+list+"\n\nИмя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ok.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве проверенных планов: "+ok.length)};
 $("zipDraft").onclick=()=>{const ps=Object.values(plans).sort((a,b)=>a.file.localeCompare(b.file,undefined,{numeric:true}));if(!ps.length)return alert("Нет открытых планов.");
  for(const p of ps)enforceVerifiedState(p);
- const name=prompt("Имя черновика (это НЕ архив проверенных планов):","kvadrix_draft.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("Черновик: планов в архиве — "+ps.length)};
+ const list=ps.map(p=>p.file+(isChecked(p)?" ✓":"")).join(", ");
+ const name=prompt("В черновик войдут ("+ps.length+"): "+list+"\n\nИмя черновика (это НЕ архив проверенных планов):","kvadrix_draft.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("Черновик: планов в архиве — "+ps.length)};
 const CRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
 function crc32(u){let c=0xffffffff;for(let i=0;i<u.length;i++)c=CRC[(c^u[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
 function makeZip(files){const parts=[],cen=[];let off=0;const enc=new TextEncoder();
@@ -305,7 +310,7 @@ const P=new Map();let gesture=null,penSeen=false,act=null;
 function sp(e){const r=cv.getBoundingClientRect();return[e.clientX-r.left,e.clientY-r.top]}
 cv.addEventListener("pointerdown",e=>{e.preventDefault();try{cv.setPointerCapture(e.pointerId)}catch(_){}if(e.pointerType==="pen")penSeen=true;
  P.set(e.pointerId,{p:sp(e),type:e.pointerType});
- if(P.size===2){act=cancelAct();startGesture();return}if(P.size>2||!cur)return;
+ if(P.size===2){act=rollbackAct();startGesture();return}if(P.size>2||!cur)return;
  const[sx,sy]=sp(e),[ix,iy]=toImg(sx,sy);
  // with Apple Pencil in use, a single finger only pans (palm rejection)
  if(e.pointerType==="touch"&&penSeen){act={k:"pan",l:[sx,sy]};return}
@@ -314,9 +319,9 @@ cv.addEventListener("pointerdown",e=>{e.preventDefault();try{cv.setPointerCaptur
  if(mode==="rect"){act={k:"rect",a:clampPt(ix,iy)};draft=[act.a,act.a];redraw();return}
  // select mode
  if(sel>=0){const s=shapes()[sel],p=pts(s);
-  for(let i=0;i<p.length;i++)if(Math.hypot(p[i][0]-ix,p[i][1]-iy)<tol){selV=i;act={k:"vert",i,snapDone:false};redraw();return}
-  if(s.shape_type==="polygon")for(let i=0;i<p.length;i++){const q=p[(i+1)%p.length];if(Math.hypot((p[i][0]+q[0])/2-ix,(p[i][1]+q[1])/2-iy)<tol*0.8){snap();s.points.splice(i+1,0,clampPt(ix,iy));selV=i+1;act={k:"vert",i:i+1,snapDone:true};changed();return}}
-  if(inside(p,ix,iy)){act={k:"move",l:[ix,iy],snapDone:false,s:[sx,sy],moved:false};return}}
+  for(let i=0;i<p.length;i++)if(Math.hypot(p[i][0]-ix,p[i][1]-iy)<tol){selV=i;act={k:"vert",i,snapDone:false,wasDirty:cur.dirty};redraw();return}
+  if(s.shape_type==="polygon")for(let i=0;i<p.length;i++){const q=p[(i+1)%p.length];if(Math.hypot((p[i][0]+q[0])/2-ix,(p[i][1]+q[1])/2-iy)<tol*0.8){const wasDirty=cur.dirty;snap();s.points.splice(i+1,0,clampPt(ix,iy));selV=i+1;act={k:"vert",i:i+1,snapDone:true,wasDirty};cur.dirty=true;redraw();return}}
+  if(inside(p,ix,iy)){act={k:"move",l:[ix,iy],snapDone:false,wasDirty:cur.dirty,s:[sx,sy],moved:false};return}}
  act={k:"pick",s:[sx,sy],l:[sx,sy],ix,iy,moved:false}});
 cv.addEventListener("pointermove",e=>{if(!P.has(e.pointerId))return;e.preventDefault();P.get(e.pointerId).p=sp(e);
  if(gesture){doGesture();return}if(!act)return;const[sx,sy]=sp(e),[ix,iy]=toImg(sx,sy);
@@ -336,8 +341,21 @@ function up(e){if(!P.has(e.pointerId))return;P.delete(e.pointerId);if(gesture){i
  else if(a.k==="pick"&&!a.moved)pick(a.ix,a.iy);
  else if(a.k==="move"&&!a.moved){const[ix,iy]=toImg(a.s[0],a.s[1]);pick(ix,iy)}
  else if(a.k==="vert"||a.k==="move"){if(a.k==="move"){const s=shapes()[sel];s.points=s.points.map(([x,y])=>[r1(x),r1(y)])}if(a.snapDone)changed();}}
-cv.addEventListener("pointerup",up);cv.addEventListener("pointercancel",up);
-function cancelAct(){if(act&&act.k==="rect"){draft=null}if(act&&(act.k==="vert"||act.k==="move")&&act.snapDone){changed()}return null}
+cv.addEventListener("pointerup",up);cv.addEventListener("pointercancel",cancelPtr);
+function rollbackAct(){
+ const a=act;act=null;if(!a||!cur)return null;
+ if(a.k==="rect"){draft=null;redraw();ui()}
+ else if((a.k==="vert"||a.k==="move")&&a.snapDone){
+  const u=cur.undo.pop();
+  if(u){cur.json=JSON.parse(u);sel=Math.min(sel,shapes().length-1);if(sel>=0)selV=Math.min(selV,pts(shapes()[sel]).length-1);else selV=-1}
+  cur.dirty=!!a.wasDirty;redraw();ui();
+ }
+ return null;
+}
+function cancelPtr(e){if(!P.has(e.pointerId))return;P.delete(e.pointerId);if(gesture){if(P.size<2)gesture=null;act=null;return}rollbackAct()}
+function abortActiveDrag(){if(act)rollbackAct();P.clear();gesture=null}
+window.addEventListener("blur",abortActiveDrag);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)abortActiveDrag()});
 function pick(ix,iy){const tol=10/view.s;let best=-1,ba=Infinity;shapes().forEach((s,i)=>{if(hidden[s.label])return;const p=pts(s);
   let hit=inside(p,ix,iy);if(!hit)for(let k=0;k<p.length;k++)if(segD(ix,iy,p[k],p[(k+1)%p.length])<tol){hit=true;break}
   if(hit){const a=area(s);if(a<ba){ba=a;best=i}}});sel=best;selV=-1;$("desc").blur();ui();redraw()}
@@ -377,6 +395,7 @@ function focusIssue(i){if(!geomReport||geomFor!==cur)renderGeom();const it=geomR
  geomActive={plan:cur,i,it};setMode("sel");
  const ptsA=[it.point,it.target].filter(q=>Array.isArray(q)&&q.every(Number.isFinite));
  if(it.segment)for(const q of it.segment)if(Array.isArray(q))ptsA.push(q);
+ if(Array.isArray(it.bbox))for(const q of it.bbox)if(Array.isArray(q))ptsA.push(q);
  if(ptsA.length){const xs=ptsA.map(q=>q[0]),ys=ptsA.map(q=>q[1]);const cx=(Math.min(...xs)+Math.max(...xs))/2,cy=(Math.min(...ys)+Math.max(...ys))/2;
   const span=Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys),1);
   const r=cv.getBoundingClientRect();const want=Math.min(r.width,r.height)*0.25;
@@ -390,6 +409,7 @@ function drawGeomOverlay(){if(!geomActive||geomActive.plan!==cur)return;const it
  if(Array.isArray(it.axis)&&it.axis.length===2){const[A,B]=it.axis;const dx=B[0]-A[0],dy=B[1]-A[1],L=Math.hypot(dx,dy)||1;const e=6;line([A[0]-dx/L*e,A[1]-dy/L*e],[B[0]+dx/L*e,B[1]+dy/L*e],"#0a84ff",3)}
  if(Array.isArray(it.segment)&&it.segment.length===2)line(it.segment[0],it.segment[1],"#ff9500",5);
  if(Array.isArray(it.point)&&Array.isArray(it.target)&&!(Array.isArray(it.axis)))line(it.point,it.target,"#ff9500",4);
+ if(Array.isArray(it.bbox)&&it.bbox.length===2){const[[x0,y0],[x1,y1]]=it.bbox;ctx.save();ctx.setLineDash([8/view.s,6/view.s]);ctx.strokeStyle="#ff9500";ctx.lineWidth=3/view.s;ctx.fillStyle="rgba(255,149,0,.14)";ctx.fillRect(x0,y0,x1-x0,y1-y0);ctx.strokeRect(x0,y0,x1-x0,y1-y0);ctx.restore()}
  if(Array.isArray(it.point))ring(it.point,"#ff9500",16);
  if(Array.isArray(it.target))ring(it.target,"#0a84ff",11);
  if(Array.isArray(it.point)&&Array.isArray(it.target)&&Array.isArray(it.axis))line(it.point,it.target,"#ff9500",3);
