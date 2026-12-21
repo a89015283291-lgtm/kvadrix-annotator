@@ -509,8 +509,71 @@ function checkRoomAreas(j){
  return out;
 }
 
+/* ---- Plan scale check (PR #7): uniform area error (all areas x2, x0.5, ...) vs. door widths ----
+   ROOM_AREA_MISMATCH compares rooms with each other (median scale), so a uniform factor on ALL stated areas
+   keeps every proportion and is invisible to it. Doors are an independent physical anchor: ordinary doors are
+   ~0.6-1.0 m wide. Implied door width = door width in px / sqrt(median polygon px area / stated area).
+   Measured on 38 real annotated plans with areas (18 Liza incl. n01/n02, 17 Maxim, n01-n10 gt):
+   median implied door width 0.719 m (O) .. 0.967 m (n08); with all areas x2: 1.017 .. 1.367 m;
+   with all areas x0.5: 0.509 .. 0.684 m. Thresholds 0.985 m and 0.70 m separate them.
+   Guards: needs >= 2 indoor rooms with area and >= 3 doors. Atypical doors are tolerated: the "too wide"
+   verdict also requires that at most 1/4 of the doors look narrow (< 0.70 m), the "too narrow" verdict that at
+   most 1/4 look wide (> 0.985 m) - so a plan dominated by double/wide doors or by narrow doors is not blocked. */
+const SCALE_DOOR_HI=0.985, SCALE_DOOR_LO=0.70, SCALE_MIN_DOORS=3;
+function doorWidthPx(p){
+ if(p.length===4){const ax=doorAxis(p);if(ax)return ax.L}
+ let best=null;
+ for(let k=0;k<p.length;k++){
+  const a=p[k],b=p[(k+1)%p.length],ang=Math.atan2(b[1]-a[1],b[0]-a[0]),c=Math.cos(ang),sn=Math.sin(ang);
+  const xs=p.map(q=>q[0]*c+q[1]*sn),ys=p.map(q=>-q[0]*sn+q[1]*c);
+  const dx=Math.max(...xs)-Math.min(...xs),dy=Math.max(...ys)-Math.min(...ys);
+  if(!best||dx*dy<best[0])best=[dx*dy,Math.max(dx,dy)];
+ }
+ return best&&best[1]>EPS?best[1]:null;
+}
+const fmtCm=v=>String(Math.round(v*100));
+function checkPlanScale(j){
+ const out=[];
+ if(!j||!Array.isArray(j.shapes))return out;
+ const indoor=[];
+ for(const r of roomPolys(j)){
+  const pa=parseRoomArea(r.desc); if(!pa||!(pa.value>0)||pa.value>AREA_MAX)continue;
+  if(OUTDOOR_RE.test(r.desc))continue;
+  indoor.push({scale:r.A/pa.value,stated:pa.value});
+ }
+ if(indoor.length<2)return out;
+ const scale=medianOf(indoor.map(x=>x.scale)); // px^2 per m^2
+ if(!(scale>0))return out;
+ const mPerPx=1/Math.sqrt(scale);
+ const doors=[];
+ j.shapes.forEach((s,index)=>{
+  if(!s||s.label!=="door"||!Array.isArray(s.points))return;
+  let p=s.points;
+  if(!p.every(q=>Array.isArray(q)&&q.length===2&&q.every(Number.isFinite)))return;
+  if(s.shape_type==="rectangle"&&p.length===2){const [[a,b],[c,d]]=p;p=[[a,b],[c,b],[c,d],[a,d]]}
+  else if(p.length<3)return;
+  const w=doorWidthPx(p); if(!(w>0))return;
+  doors.push({index,poly:p,wm:w*mPerPx});
+ });
+ if(doors.length<SCALE_MIN_DOORS)return out;
+ const n=doors.length, wm=doors.map(d=>d.wm), med=medianOf(wm);
+ const narrow=wm.filter(w=>w<SCALE_DOOR_LO).length, wide=wm.filter(w=>w>SCALE_DOOR_HI).length;
+ const total=indoor.reduce((t,x)=>t+x.stated,0);
+ const common={code:"PLAN_SCALE_MISMATCH",shape:doors[0].index,bbox:bboxOf(doors[0].poly),medianDoorM:med,doors:n,
+  doorWidthsM:wm.map(w=>Math.round(w*1000)/1000),statedTotalM2:total};
+ const tail=" Общая площадь внутренних помещений по подписям — "+fmtArea(total)+" м². Сверьте площади всех помещений с цифрами на исходном плане: пропорции между комнатами при такой ошибке остаются правильными, поэтому обычная проверка площадей её не видит.";
+ if(med>SCALE_DOOR_HI+EPS&&narrow<=n/4){
+  out.push({severity:"error",...common,direction:"too_wide",
+   message:"Общий масштаб площадей не сходится с шириной дверей: при указанных площадях типичная дверь получается шириной около "+fmtCm(med)+" см, а обычные двери бывают примерно 60–100 см. Похоже, площади всех помещений завышены в одно и то же число раз (например, вдвое)."+tail});
+ }else if(med<SCALE_DOOR_LO-EPS&&wide<=n/4){
+  out.push({severity:"error",...common,direction:"too_narrow",
+   message:"Общий масштаб площадей не сходится с шириной дверей: при указанных площадях типичная дверь получается шириной около "+fmtCm(med)+" см, а обычные двери бывают примерно 60–100 см. Похоже, площади всех помещений занижены в одно и то же число раз (например, вдвое)."+tail});
+ }
+ return out;
+}
+
 function check(j){let rep;try{rep=run(j)}catch(e){rep={issues:[{severity:"error",code:"INTERNAL",message:"Проверка не смогла обработать файл: "+e.message}]}}
- const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues)).concat(detectMissingRooms(j),checkRoomAreas(j));
+ const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues)).concat(detectMissingRooms(j),checkRoomAreas(j),checkPlanScale(j));
  c.errors=c.issues.filter(x=>x.severity==="error").length;c.warnings=c.issues.filter(x=>x.severity==="warning").length;c.review=c.issues.filter(x=>x.severity==="review").length;
  const order={error:0,warning:1,review:2};c.issues=c.issues.map((x,i)=>[x,i]).sort((a,b)=>(order[a[0].severity]-order[b[0].severity])||(a[1]-b[1])).map(x=>x[0]);
  c.status=c.errors?"error":c.warnings?"warning":c.review?"review":"ok";return c}
@@ -529,5 +592,5 @@ function approvalContent(j){
 function fnv(str,seed){let h=seed>>>0;for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);h^=c&255;h=Math.imul(h,16777619)>>>0;h^=c>>>8;h=Math.imul(h,16777619)>>>0}return h>>>0}
 function fingerprint(j){const s=approvalContent(j);return fnv(s,0x811c9dc5).toString(16).padStart(8,"0")+fnv(s,0x01000193^0x811c9dc5).toString(16).padStart(8,"0")}
 
-return {run,validate,doorAxis,nearest,inside,segment,check,classify,detectMissingRooms,checkRoomAreas,parseRoomArea,fingerprint,TOL,WARN_MAX};
+return {run,validate,doorAxis,nearest,inside,segment,check,classify,detectMissingRooms,checkRoomAreas,checkPlanScale,parseRoomArea,fingerprint,TOL,WARN_MAX};
 });
