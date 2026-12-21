@@ -225,7 +225,9 @@ $("checked").onchange=e=>{if(!cur)return;snap();
   setCheckedFlag(cur,true);cur.appr=G.fingerprint(cur.json);cur.apprNote=""}
  else{setCheckedFlag(cur,false);cur.appr=null;cur.apprNote=""}
  changed()};
-$("delS").onclick=()=>{if(sel<0)return;snap();shapes().splice(sel,1);sel=-1;selV=-1;changed()};
+// Deleting a shape asks for confirmation first (easy to tap "🗑 Фигуру" by accident on iPad). Cancel leaves the plan, dirty flag and undo stack untouched.
+function shapeTitle(s){const RU_L={wall:"стена",room:"помещение",door:"дверь",window:"окно"};const t=(RU_L[s.label]||"фигура")+" ("+(s.label||"?")+")";const d=String(s.description||"").replace(/\s+/g," ").trim();return d?t+" «"+d+"»":t}
+$("delS").onclick=()=>{if(!cur||sel<0)return;const s=shapes()[sel];if(!s)return;if(!confirm("Удалить "+shapeTitle(s)+"?\nОтмена — фигура останется. Удаление можно вернуть кнопкой «Отменить»."))return;snap();shapes().splice(sel,1);sel=-1;selV=-1;changed()};
 $("delV").onclick=()=>{const s=shapes()[sel];if(!s||selV<0||s.points.length<=3)return;snap();s.points.splice(selV,1);selV=-1;changed()};
 
 /* ---------- Export ---------- */

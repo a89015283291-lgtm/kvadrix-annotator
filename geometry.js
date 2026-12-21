@@ -400,6 +400,17 @@ function detectMissingRooms(j){
 
 /* ---- Room area check: stated area in room description vs. polygon area at the plan's own scale ---- */
 const AREA_ERR=0.30, AREA_WARN=0.15, AREA_MAX=500, PAIR_RATIO=1.5;
+/* Adaptive error threshold (PR #6). Plan noise = median |stated/expected - 1| over indoor rooms.
+   Measured on 35 real plans (18 Liza + 17 Maxim): on very consistent plans (noise <= 0.55%) the largest real
+   deviation is 5.4% (Maxim I), while +-10% / +0.5 m2 area edits on n01/n02 deviate by >= 8.5%.
+   Plans with noise 0.55-3.5% contain real deviations up to 16.4% (Maxim M, прихожая 6.2), noisy plans up to 25.1% (Maxim K).
+   So: noise <= 0.55% -> 8%; noise <= 3.5% -> 19%; noisier -> 30% (never above the old 30%). */
+const AREA_TIGHT_NOISE=0.0055, AREA_TIGHT_ERR=0.08, AREA_MID_NOISE=0.035, AREA_MID_ERR=0.19;
+function areaErrorThreshold(noise){
+ if(noise<=AREA_TIGHT_NOISE+EPS)return AREA_TIGHT_ERR;
+ if(noise<=AREA_MID_NOISE+EPS)return AREA_MID_ERR;
+ return AREA_ERR;
+}
 const OUT_LO=0.22, OUT_HI=1.35; // plausible stated/real ratio for balconies, loggias, terraces (БТИ 0.3 / 0.5 / 1)
 const OUTDOOR_RE=/балкон|лоджи|террас|веранд|patio|terrace|balcony|loggia/i;
 const UNIT_RE=/^(?:м\s*[2²]|m\s*[2²]|кв\.?\s*м)/i;
@@ -465,6 +476,8 @@ function checkRoomAreas(j){
  if(indoor.length<2)return out; // no reliable plan scale
  const scale=medianOf(indoor.map(x=>x.scale));
  if(!(scale>0))return out;
+ const planNoise=medianOf(indoor.map(x=>Math.abs(x.stated/(x.A/scale)-1)));
+ const errThr=indoor.length>=3?areaErrorThreshold(planNoise):AREA_ERR;
  if(indoor.length===2){
   const [a,b]=indoor, ratio=Math.max(a.scale,b.scale)/Math.min(a.scale,b.scale);
   if(ratio>PAIR_RATIO+EPS){
@@ -485,7 +498,7 @@ function checkRoomAreas(j){
    for(const k of [0.5,0.3]){const dk=Math.abs(ratio/k-1);if(dk<dev){dev=dk;coef=k}}
   }
   const expText=coef===1?fmtArea(expected)+" м²":fmtArea(expected)+" м² (или около "+fmtArea(expected*coef)+" м² с понижающим коэффициентом "+String(coef).replace(".",",")+")";
-  if(dev>AREA_ERR+EPS){
+  if(dev>errThr+EPS){
    out.push({severity:"error",code:"ROOM_AREA_MISMATCH",...x.base,expectedM2:expected*coef,deviation:dev,
     message:"Площадь "+x.name+" сильно расходится с размером контура (ожидается около "+expText+"). Проверьте цифру на плане."});
   }else if(dev>AREA_WARN+EPS){
