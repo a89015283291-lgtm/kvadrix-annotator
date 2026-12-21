@@ -1,0 +1,1 @@
+{"version": "5.4.1", "flags": {"checked_by_human": true}, "shapes": [{"label": "wall", "points": [[30, 30], [130, 40]], "group_id": null, "description": "", "shape_type": "rectangle", "flags": {}}], "imagePath": "synthetic.png", "imageData": null, "imageHeight": 180, "imageWidth": 180}

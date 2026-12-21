@@ -73,9 +73,9 @@ function run(j,{tolerance=TOL}={}){
  const walls=shapes.filter(s=>s.label==="wall"),rooms=shapes.filter(s=>s.label==="room"),openings=shapes.filter(s=>["door","window"].includes(s.label));
  const addIssue=(severity,code,message,data={})=>issues.push({severity,code,message,...data});
  const fmt=x=>Number.isFinite(x)?x.toFixed(2):"не найдено";
- if(!walls.length)addIssue("review","NO_WALLS","Нет валидных стен для проверки сопряжений.");
- if(!rooms.length)addIssue("review","NO_ROOMS","Нет валидных помещений.");
- if(!openings.some(s=>s.label==="door"))addIssue("review","NO_DOORS","Двери отсутствуют; подтвердите по оригиналу.");
+ if(!walls.length)addIssue("error","NO_WALLS","На плане нет стен. Разметка неполная — в архив проверенных такой план попасть не может.");
+ if(!rooms.length)addIssue("error","NO_ROOMS","На плане нет помещений. Разметка неполная — в архив проверенных такой план попасть не может.");
+ if(!openings.some(s=>s.label==="door"))addIssue("error","NO_DOORS","На плане нет ни одной двери. У квартиры всегда есть хотя бы входная дверь — отметьте двери.");
  for(const d of openings){
   const ax=doorAxis(d.poly);
   if(!ax){addIssue("review","OPENING_AXIS","Нельзя надёжно определить косяки и середину проёма. Уточните форму.",{shape:d.index,point:d.poly[0]});continue}
@@ -197,6 +197,66 @@ function run(j,{tolerance=TOL}={}){
  return {version:"0.1.0",tolerancePx:TOL,sampleStepPx:STEP,imagePath:j?.imagePath??null,checkedByHuman:j?.flags?.checked_by_human===true,geometryStatus:errors?"FAIL":review?"REVIEW":"PASS",eligibleForAutomaticExport:false,exportGate:errors?"BLOCK_ERROR":review?"BLOCK_REVIEW":j?.flags?.checked_by_human!==true?"BLOCK_HUMAN":"AWAIT_ORIGINAL_VERIFICATION",errors,review,issues,doors:openingResults,jambs:jambResults,rooms:roomResults};
 }
 
+/* ---- Open-zone / virtual boundaries and ambiguous architectural cases ----
+   A ROOM_WALL issue means a room boundary is farther than 2 px from any wall/window.
+   If that boundary runs along the boundary of ANOTHER room (two rooms share the edge, no wall between them),
+   it is an open-zone (virtual) boundary: кухня/гостиная separated by a dashed line, спальня/гардеробная, etc.
+   Pulling it to the nearest wall would corrupt the markup, so it becomes a non-blocking note.
+   An unsupported outer boundary of a balcony/terrace/loggia (railing, parapet, glazing not annotated as wall)
+   is an ambiguous architectural case: non-blocking note. */
+function polyOf(s){let p=s.points;if(s.shape_type==="rectangle"&&p.length===2){const[[a,b],[c,d]]=p;return[[a,b],[c,b],[c,d],[a,d]]}return p}
+function sharedWithOtherRoom(j,it){
+ if(!Array.isArray(it.segment))return null;
+ const [a,b]=it.segment,L=dist(a,b),n=Math.max(2,Math.ceil(L));
+ let best=null;
+ j.shapes.forEach((s,i)=>{
+  if(i===it.shape||!s||s.label!=="room"||!Array.isArray(s.points)||s.points.length<3)return;
+  const q=polyOf(s);let near=0;
+  for(let k=0;k<=n;k++){const p=mix(a,b,k/n);if(nearest(p,q).distance<=3)near++}
+  const frac=near/(n+1);if(!best||frac>best.frac)best={frac,room:i};
+ });
+ if(best&&best.frac>=0.8)return best;
+ /* the shared edge may be split between several neighbouring rooms: count samples covered by ANY other room */
+ let uni=0;
+ for(let k=0;k<=n;k++){const p=mix(a,b,k/n);
+  if(j.shapes.some((s,i)=>i!==it.shape&&s&&s.label==="room"&&Array.isArray(s.points)&&s.points.length>=3&&nearest(p,polyOf(s)).distance<=3))uni++}
+ if(best&&uni/(n+1)>=0.8)return {frac:uni/(n+1),room:best.room};
+ return null;
+}
+const OUTER_ZONE=/балкон|лоджи|террас|переход|проход|галере/i;
+function refineArchitectural(j,issues){
+ if(!j||!Array.isArray(j.shapes))return issues;
+ return issues.map(it=>{
+  if(it.code!=="ROOM_WALL"||!(it.severity==="error"||it.severity==="warning"))return it;
+  if(!(it.deviationPx>6))return it;
+  const o=Object.assign({},it),room=j.shapes[it.shape];
+  const sh=sharedWithOtherRoom(j,it);
+  if(sh){o.severity="review";o.code="OPEN_ZONE";o.other=sh.room;o.geometryCode="ROOM_WALL";
+   const other=j.shapes[sh.room];
+   o.message="Открытая граница между «"+((room&&room.description)||"помещение")+"» и «"+((other&&other.description)||"помещение")+"»: вдоль неё нет стены, помещения граничат напрямую (например, пунктир на плане). Это не ошибка — не переносите границу к стене.";
+   return o}
+  const [ca,cb]=it.segment;
+  if(Math.hypot(cb[0]-ca[0],cb[1]-ca[1])<25){o.severity="review";o.code="CORNER_DETAIL";o.geometryCode="ROOM_WALL";
+   o.message="Короткий участок границы «"+((room&&room.description)||"помещение")+"» у угла, проёма или стыка с наклонной наружной линией не лежит на стене. Обычно это деталь угла (сверьте с картинкой), а не сдвиг границы.";
+   return o}
+  if(room&&OUTER_ZONE.test(room.description||"")){o.severity="review";o.code="OUTER_EDGE";o.geometryCode="ROOM_WALL";
+   o.message="Наружная граница «"+(room.description||"помещение")+"» идёт не по стене (перила, парапет или остекление). Сверьте с картинкой; если граница проведена по линии ограждения на чертеже — всё в порядке.";
+   return o}
+  return o;
+ });
+}
+function refineJambs(j,issues){
+ if(!j||!Array.isArray(j.shapes))return issues;
+ const ops=j.shapes.map((s,i)=>({s,i})).filter(x=>x.s&&["door","window"].includes(x.s.label)&&Array.isArray(x.s.points)&&x.s.points.length>=3);
+ return issues.map(it=>{
+  if(it.code!=="JAMB_WALL"||it.severity!=="error"||!(it.deviationPx>6)||!Array.isArray(it.point))return it;
+  const hit=ops.find(x=>x.i!==it.shape&&nearest(it.point,polyOf(x.s)).distance<=2.5);
+  if(!hit)return it;
+  const o=Object.assign({},it);o.severity="review";o.code="JAMB_OPENING";o.other=hit.i;o.geometryCode="JAMB_WALL";
+  o.message="Косяк проёма примыкает не к стене, а к соседнему проёму ("+(hit.s.label==="window"?"окно":"дверь")+"), например дверь между окнами на балкон или террасу. Сверьте с картинкой.";
+  return o;
+ });
+}
 /* ---- Editor integration layer: severity bands, Russian texts, approval fingerprint ----
    TOL (2 px) stays the prototype tolerance. Distance-based deviations in (2; 2.5] px become
    non-blocking "warning"s; above 2.5 px they stay blocking "error"s. See README-geometry.md. */
@@ -216,7 +276,7 @@ function classify(rep){
   if(o.severity==="error"&&DISTANCE_CODES.has(o.code)&&Number.isFinite(o.deviationPx)&&o.deviationPx<=WARN_MAX+EPS)
    o.severity="warning";
   if(o.severity==="review"&&RU_REVIEW[o.code])o.message=RU_REVIEW[o.code];
-  if(o.severity==="warning"&&Number.isFinite(o.deviationPx))o.message=o.message.replace(/\.$/,"")+" — пограничное отклонение: чуть больше допуска 2 px (не больше 2,5 px), экспорт не блокирует.";
+  if(o.severity==="warning"&&Number.isFinite(o.deviationPx))o.message=o.message.replace(/\.$/,"")+" — пограничное отклонение: чуть больше допуска 2 px (не больше 2,5 px). Нужно разобрать предупреждение и подтвердить это галочкой под списком.";
   return o;
  });
  const errors=issues.filter(x=>x.severity==="error").length, warnings=issues.filter(x=>x.severity==="warning").length, review=issues.filter(x=>x.severity==="review").length;
@@ -224,7 +284,11 @@ function classify(rep){
  issues.sort((a,b)=>order[a.severity]-order[b.severity]);
  return {status:errors?"error":warnings?"warning":review?"review":"ok",errors,warnings,review,issues,tolerancePx:TOL,warnMaxPx:WARN_MAX};
 }
-function check(j){let rep;try{rep=run(j)}catch(e){rep={issues:[{severity:"error",code:"INTERNAL",message:"Проверка не смогла обработать файл: "+e.message}]}}return classify(rep)}
+function check(j){let rep;try{rep=run(j)}catch(e){rep={issues:[{severity:"error",code:"INTERNAL",message:"Проверка не смогла обработать файл: "+e.message}]}}
+ const c=classify(rep);c.issues=refineJambs(j,refineArchitectural(j,c.issues));
+ c.errors=c.issues.filter(x=>x.severity==="error").length;c.warnings=c.issues.filter(x=>x.severity==="warning").length;c.review=c.issues.filter(x=>x.severity==="review").length;
+ const order={error:0,warning:1,review:2};c.issues=c.issues.map((x,i)=>[x,i]).sort((a,b)=>(order[a[0].severity]-order[b[0].severity])||(a[1]-b[1])).map(x=>x[0]);
+ c.status=c.errors?"error":c.warnings?"warning":c.review?"review":"ok";return c}
 // Deterministic 64-bit fingerprint (two FNV-1a streams) of everything except flags.checked_by_human and imageData.
 function canonical(v){
  if(v===null||typeof v!=="object"){const s=JSON.stringify(v);return s===undefined?"null":s}
