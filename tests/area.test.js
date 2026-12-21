@@ -136,3 +136,56 @@ test("real plans: balconies/terraces with БТИ coefficients (Q, R ~0.5; T, M ~
   for (const [d, f] of [[LIZA, "Q.json"], [LIZA, "R.json"], [LIZA, "T.json"], [LIZA, "V.json"], [MAXIM, "G.json"], [MAXIM, "M.json"]])
     assert.deepEqual(areaIssues(readDir(d, f)).filter(x => /балкон|террас/i.test(x.message)), [], f);
 });
+
+// ---- PR #6: adaptive threshold ----
+const setArea = (j0, i, v) => { const j = clone(j0); const s = j.shapes[i]; const pa = G.parseRoomArea(s.description); const k = s.description.indexOf(pa.text); s.description = s.description.slice(0, k) + v + s.description.slice(k + pa.text.length); return j; };
+const roomsWithArea = j => j.shapes.map((s, i) => [s, i]).filter(([s]) => s && s.label === "room" && G.parseRoomArea(s.description) && G.parseRoomArea(s.description).value > 0).map(([s, i]) => [s, i, G.parseRoomArea(s.description)]);
+
+test("PR6 n01 + n02: +-10% and +-12% on all 8 rooms, and bathroom +0.5 (4.4 -> 4.9, 4.3 -> 4.8), are blocking ROOM_AREA_MISMATCH", { skip: !have(LIZA) }, () => {
+  let n10 = 0, n05 = 0;
+  for (const f of ["n01.json", "n02.json"]) {
+    const j0 = readDir(LIZA, f);
+    assert.deepEqual(areaErrors(j0), [], f);
+    const rooms = roomsWithArea(j0);
+    assert.equal(rooms.length, 4, f);
+    for (const [s, i, pa] of rooms) {
+      for (const k of [1.1, 0.9, 1.12, 0.88]) {
+        const j = setArea(j0, i, (Math.round(pa.value * k * 10) / 10).toFixed(1));
+        assert.ok(areaErrors(j).some(x => x.code === "ROOM_AREA_MISMATCH" && x.shape === i), f + " " + s.description + " x" + k);
+        if (k === 1.1 || k === 0.9) n10++;
+      }
+      if (/ванная/.test(s.description)) {
+        for (const d of [0.5, -0.5]) {
+          const j = setArea(j0, i, (pa.value + d).toFixed(1));
+          assert.ok(areaErrors(j).some(x => x.code === "ROOM_AREA_MISMATCH" && x.shape === i), f + " " + s.description + " " + d);
+          n05++;
+        }
+      }
+    }
+  }
+  assert.equal(n10, 16); assert.equal(n05, 4);
+  const n01 = readDir(LIZA, "n01.json");
+  assert.equal(areaErrors(withDesc(n01, "ванная 4.4", "ванная 4.9")).length, 1);
+});
+
+test("PR6: 0 blocking area issues on the 35 real plans except the real kitchen/living boundary error on Liza O; previous warnings stay warnings", { skip: !(have(LIZA) && have(MAXIM)) }, () => {
+  let n = 0;
+  for (const [tag, d] of [["liza", LIZA], ["maxim", MAXIM]]) for (const f of fs.readdirSync(d).filter(f => f.endsWith(".json")).sort()) {
+    n++;
+    const j = readDir(d, f);
+    const e = areaErrors(j).map(x => x.code + "#" + x.shape);
+    if (tag === "liza" && f === "O.json") { assert.deepEqual(e, ["ROOM_AREA_MISMATCH#42"], f); continue; }
+    assert.deepEqual(e, [], tag + "/" + f + " " + JSON.stringify(e));
+  }
+  assert.equal(n, 35);
+  for (const [d, f] of [[MAXIM, "M.json"], [MAXIM, "K.json"], [LIZA, "O.json"]])
+    assert.ok(areaIssues(readDir(d, f)).some(x => x.severity === "warning"), f);
+});
+
+test("PR6 synthetic tight plan: ~10% deviation is blocked, ~5% is not", () => {
+  const tight = synth([["жилая 16", 16], ["кухня 10", 10], ["спальня 12", 12], ["ванная 4", 4]]);
+  assert.deepEqual(areaIssues(tight), []);
+  assert.equal(areaErrors(withDesc(tight, "ванная 4", "ванная 4.4")).length, 1);
+  assert.equal(areaErrors(withDesc(tight, "ванная 4", "ванная 3.6")).length, 1);
+  assert.equal(areaErrors(withDesc(tight, "ванная 4", "ванная 4.2")).length, 0);
+});

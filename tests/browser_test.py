@@ -163,6 +163,7 @@ def run(pw, label, viewport, touch):
     st = state(page)
     check(f"{label}: undo after label change restores tick", st and st["checked"], st)
     sel = select_shape(page, rooms[0])
+    page.once("dialog", lambda d: d.accept())  # PR #6: deleting a shape asks for confirmation
     page.click("#delS"); page.wait_for_timeout(400)
     st = state(page)
     check(f"{label}: delete shape clears stale tick", st and not st["checked"], st)
