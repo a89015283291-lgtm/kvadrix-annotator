@@ -106,3 +106,66 @@ test("synthetic open-zone still passes with 0 errors", { skip: !havePIL }, () =>
   assert.equal(r.errors, 0);
   assert.ok(r.issues.some(x => x.code === "OPEN_ZONE" && x.severity === "review"));
 });
+
+test("deleting EVERY room in n01 and n02 (8/8) is blocked with MISSING_ROOM", () => {
+  let totalRooms = 0;
+  for (const name of ["n01_corrected", "n02"]) {
+    const base = read(name);
+    assert.equal(G.detectMissingRooms(base).length, 0, name + " clean should have 0 MISSING_ROOM");
+    base.shapes.forEach((s, idx) => {
+      if (s.label !== "room") return;
+      totalRooms++;
+      const j = clone(base);
+      j.shapes.splice(idx, 1);
+      const r = G.check(j);
+      const miss = r.issues.find(x => x.severity === "error" && x.code === "MISSING_ROOM");
+      assert.ok(miss, name + " del room #" + idx + " (" + s.description + ") not caught: " + JSON.stringify(r.issues.map(i => i.code)));
+      assert.ok(Array.isArray(miss.point) && miss.point.length === 2);
+      assert.ok(Array.isArray(miss.bbox) && miss.bbox.length === 2);
+    });
+  }
+  assert.equal(totalRooms, 8);
+});
+
+test("shrinking a room in n01 leaves an unannotated enclosed cavity -> blocked with MISSING_ROOM", () => {
+  const j = clone(read("n01_corrected"));
+  const living = j.shapes.find(s => s.label === "room" && /жилая/i.test(s.description || ""));
+  assert.ok(living);
+  const xs = living.points.map(q => q[0]);
+  const midX = (Math.min(...xs) + Math.max(...xs)) / 2;
+  living.points = living.points.map(([x, y]) => [x > midX ? midX : x, y]);
+  const r = G.check(j);
+  assert.ok(has(r, "MISSING_ROOM"), "shrunk room should trigger MISSING_ROOM");
+});
+
+test("duplicating every door/window/room in n01 & n02 (26/26) is blocked", () => {
+  let total = 0;
+  for (const name of ["n01_corrected", "n02"]) {
+    const base = read(name);
+    base.shapes.forEach((s, idx) => {
+      if (!["door", "window", "room"].includes(s.label)) return;
+      total++;
+      const j = clone(base);
+      j.shapes.push(clone(s));
+      const r = G.check(j);
+      assert.ok(has(r, "DUPLICATE_SHAPE"), name + " dup #" + idx + " not caught");
+    });
+  }
+  assert.equal(total, 26);
+});
+
+test("shifting every door/window/room right by +5 px in n01 & n02 (26/26) is blocked", { skip: !havePIL }, () => {
+  let total = 0;
+  for (const [name, imgFile] of [["n01_corrected", "n01.png"], ["n02", "n02.png"]]) {
+    const base = read(name), img = loadImage(imgFile);
+    base.shapes.forEach((s, idx) => {
+      if (!["door", "window", "room"].includes(s.label)) return;
+      total++;
+      const j = clone(base);
+      j.shapes[idx].points = j.shapes[idx].points.map(([x, y]) => [x + 5, y]);
+      const r = full(j, img);
+      assert.ok(r.errors >= 1, name + " +5px shift #" + idx + " (" + s.label + ") not caught");
+    });
+  }
+  assert.equal(total, 26);
+});
