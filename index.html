@@ -24,6 +24,16 @@ textarea{width:100%;font-size:17px;min-height:60px;border-radius:8px;padding:6px
 .chk{display:flex;align-items:center;gap:10px;min-height:48px;font-size:17px}
 .chk input{width:28px;height:28px}
 #help{font-size:13px;color:#bbb;line-height:1.4}
+#geom{margin-top:6px}
+#geomList{max-height:34vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+#geomBadge{padding:8px 10px;border-radius:8px;font-size:15px;font-weight:bold;background:#3a3a3a;margin:4px 0}
+#geomBadge.ok{background:#1f6f3a}#geomBadge.warning{background:#8a6d00}#geomBadge.review{background:#1f4f7a}#geomBadge.error{background:#8a2a2a}
+.gi{display:block;width:100%;text-align:left;font-size:14px;line-height:1.3;min-height:44px;margin:3px 0;padding:6px 8px;border-left:8px solid #777;white-space:normal}
+.gi.error{border-left-color:#ff453a}.gi.warning{border-left-color:#ffd60a}.gi.review{border-left-color:#64d2ff}
+.gi.act{outline:3px solid #fff}
+#geomNote{font-size:13px;color:#ffd60a;line-height:1.3;margin:2px 0}
+#geomLegend{font-size:12px;color:#bbb;line-height:1.3}
+button.draft{background:#4a4a4a;border-style:dashed}
 </style></head><body>
 <div id="app">
 <div id="side">
@@ -31,6 +41,9 @@ textarea{width:100%;font-size:17px;min-height:60px;border-radius:8px;padding:6px
  <input id="fi" type="file" multiple accept=".json,.jpg,.jpeg,.png,.zip,image/*,application/json,application/zip" style="display:none">
  <select id="plan"></select>
  <div class="row"><button id="prev">◀ Пред.</button><button id="next">След. ▶</button></div>
+ <h3>Проверка геометрии</h3>
+ <div id="geom"><div id="geomBadge">Откройте план</div><div id="geomNote"></div><div id="geomList"></div>
+ <div id="geomLegend">Нажмите на замечание — план приблизится к этому месту. <span style="color:#ff9500">Оранжевая</span> линия — как сейчас, <span style="color:#0a84ff">синяя</span> — где должна быть граница. Проверка ничего не исправляет сама.</div></div>
  <h3>Режим</h3>
  <button id="mSel" class="on">✋ Выбор и правка</button>
  <button id="mPoly">⬠ Многоугольник</button>
@@ -48,6 +61,7 @@ textarea{width:100%;font-size:17px;min-height:60px;border-radius:8px;padding:6px
  <h3>Сохранение</h3>
  <button id="save" class="ok">💾 Сохранить JSON этого плана</button>
  <button id="zip">🗜 Скачать архив проверенных (zip)</button>
+ <button id="zipDraft" class="draft">📝 Скачать черновик ZIP (все планы)</button>
  <button id="fit">⤢ Весь план на экран</button>
  <h3>Подсказка</h3>
  <div id="help">Два пальца — двигать и масштабировать. Один палец по пустому месту — двигать план.
@@ -57,6 +71,7 @@ textarea{width:100%;font-size:17px;min-height:60px;border-radius:8px;padding:6px
 </div>
 <div id="main"><canvas id="cv"></canvas><div id="status">Откройте файлы плана</div><div id="msg"></div></div>
 </div>
+<script src="geometry.js"></script>
 <script>
 "use strict";
 const LABELS=["wall","door","window","room"];
@@ -94,11 +109,27 @@ async function addFile(path,blob){const base=path.split("/").pop();if(!base||bas
   for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base&&!p.img)loadImg(p);return 1}
  if(low.endsWith(".json")&&low!="sources.json"&&low!="raw.json"){const text=blob instanceof Blob?await blob.text():new TextDecoder().decode(blob);
   let j;try{j=JSON.parse(text)}catch(e){return 0}if(!j||!Array.isArray(j.shapes)||!("imagePath" in j))return 0;
-  const name=base.replace(/\.json$/i,"");const p={name,file:base,orig:text,json:j,img:null,undo:[],dirty:false};
+  const name=base.replace(/\.json$/i,"");const p={name,file:base,orig:text,json:j,img:null,undo:[],dirty:false,fileJson:j};
   const saved=localStorage.getItem(LS+base);
   if(saved&&saved!==text){try{const sj=JSON.parse(saved);if(confirm("Для "+base+" есть несохранённая в файл работа из прошлого раза. Продолжить с неё?\n(Отмена — открыть исходный файл)")){p.json=sj;p.dirty=true}else localStorage.removeItem(LS+base)}catch(e){}}
-  plans[name]=p;loadImg(p);return 1}return 0}
-function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{p.img=im;if(cur===p){fit();}};im.src=u}
+  initApproval(p);plans[name]=p;loadImg(p);return 1}return 0}
+/* ---------- Approval (checked_by_human) tied to a content fingerprint ----------
+   p.appr = fingerprint of the content at the moment the plan was approved (loaded as checked, or the box was ticked). It is kept after an automatic reset, so undo back to exactly the approved content restores the tick.
+   Any later change of geometry/labels/descriptions makes the fingerprint differ -> the tick is removed. */
+const G=window.KvadrixGeometry;
+function isChecked(p){return !!(p.json.flags&&p.json.flags.checked_by_human)}
+function setCheckedFlag(p,v){p.json.flags=p.json.flags||{};p.json.flags.checked_by_human=v}
+function initApproval(p){p.appr=null;p.apprNote="";
+ if(p.dirty&&p.fileJson&&isChecked(p)&&G.fingerprint(p.fileJson)!==G.fingerprint(p.json)){setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: восстановленная работа отличается от файла. Проверьте план снова.";return}
+ if(isChecked(p)){const rep=G.check(p.json);
+  if(rep.errors){setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята при открытии: проверка геометрии нашла ошибок — "+rep.errors+"."}
+  else p.appr=G.fingerprint(p.json)}}
+function syncApproval(p){if(!p)return false;
+ if(!isChecked(p)){if(p.appr&&p.apprNote&&G.fingerprint(p.json)===p.appr){setCheckedFlag(p,true);p.apprNote="";if(p===cur)$("checked").checked=true}return false}
+ if(p.appr&&G.fingerprint(p.json)===p.appr)return false;
+ setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: после проверки план был изменён. Проверьте его снова.";
+ if(p===cur)$("checked").checked=false;return true}
+function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{p.img=im;refreshList();if(cur===p){fit();}};im.src=u}
 async function readZip(buf){const dv=new DataView(buf),u8=new Uint8Array(buf);let e=buf.byteLength-22;
  while(e>=0&&dv.getUint32(e,true)!==0x06054b50)e--;if(e<0)throw new Error("не zip");
  const cnt=dv.getUint16(e+10,true);let o=dv.getUint32(e+16,true);const out=[];
@@ -113,7 +144,7 @@ function refreshList(){const s=$("plan");const ks=Object.keys(plans).sort((a,b)=
 $("plan").onchange=e=>openPlan(e.target.value);
 function step(d){const ks=[...$("plan").options].map(o=>o.value);const i=ks.indexOf(cur&&cur.name);const k=ks[i+d];if(k)openPlan(k)}
 $("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
-function openPlan(k){cur=plans[k];sel=-1;selV=-1;draft=null;refreshList();$("checked").checked=!!(cur.json.flags||{}).checked_by_human;fit();ui()}
+function openPlan(k){cur=plans[k];sel=-1;selV=-1;draft=null;geomActive=null;syncApproval(cur);refreshList();$("checked").checked=isChecked(cur);fit();ui();scheduleCheck()}
 
 /* ---------- Geometry helpers ---------- */
 const shapes=()=>cur?cur.json.shapes:[];
@@ -127,8 +158,8 @@ function clampPt(x,y){const W=cur.json.imageWidth,H=cur.json.imageHeight;return[
 
 /* ---------- Undo / change tracking ---------- */
 function snap(){cur.undo.push(JSON.stringify(cur.json));if(cur.undo.length>200)cur.undo.shift()}
-function changed(){cur.dirty=true;try{localStorage.setItem(LS+cur.file,JSON.stringify(cur.json))}catch(e){}refreshList();ui();redraw()}
-$("undo").onclick=()=>{if(!cur)return;if(draft){draft=null;redraw();ui();return}const u=cur.undo.pop();if(!u)return msg("Нечего отменять");cur.json=JSON.parse(u);sel=Math.min(sel,shapes().length-1);selV=-1;$("checked").checked=!!(cur.json.flags||{}).checked_by_human;changed()};
+function changed(){syncApproval(cur);scheduleCheck();cur.dirty=true;try{localStorage.setItem(LS+cur.file,JSON.stringify(cur.json))}catch(e){}refreshList();ui();redraw()}
+$("undo").onclick=()=>{if(!cur)return;if(draft){draft=null;redraw();ui();return}const u=cur.undo.pop();if(!u)return msg("Нечего отменять");cur.json=JSON.parse(u);sel=Math.min(sel,shapes().length-1);selV=-1;changed();$("checked").checked=isChecked(cur);scheduleCheck()};
 
 /* ---------- UI ---------- */
 $("labels").innerHTML=LABELS.map(l=>`<button data-l="${l}" class="lab" style="border-left:12px solid ${COLORS[l]}">${l} — ${RU[l]}</button>`).join("");
@@ -152,13 +183,18 @@ function ui(){$("mSel").classList.toggle("on",mode==="sel");$("mPoly").classList
  $("status").textContent=st}
 let descSnap=false;
 $("desc").onfocus=()=>{descSnap=false};
-$("desc").oninput=e=>{if(sel<0)return;if(!descSnap){snap();descSnap=true}setDesc(shapes()[sel],e.target.value);cur.dirty=true;try{localStorage.setItem(LS+cur.file,JSON.stringify(cur.json))}catch(e){}ui()};
+$("desc").oninput=e=>{if(sel<0)return;if(!descSnap){snap();descSnap=true}setDesc(shapes()[sel],e.target.value);syncApproval(cur);scheduleCheck();cur.dirty=true;try{localStorage.setItem(LS+cur.file,JSON.stringify(cur.json))}catch(e){}refreshList();ui()};
 $("desc").onblur=()=>{if(cur){refreshList();redraw()}};
 function setDesc(s,v){if("description" in s){s.description=v;return}
  // insert key in LabelMe order: label, points, group_id, description, shape_type, flags
  const o={};for(const k of Object.keys(s)){o[k]=s[k];if(k==="group_id")o.description=v}if(!("description" in o))o.description=v;
  for(const k of Object.keys(s))delete s[k];Object.assign(s,o)}
-$("checked").onchange=e=>{if(!cur)return;snap();cur.json.flags=cur.json.flags||{};cur.json.flags.checked_by_human=e.target.checked;changed()};
+$("checked").onchange=e=>{if(!cur)return;snap();
+ if(e.target.checked){const rep=G.check(cur.json);
+  if(rep.errors){e.target.checked=false;cur.undo.pop();alert("Нельзя отметить «План проверен»: проверка геометрии нашла ошибок — "+rep.errors+".\nИсправьте красные пункты в списке «Проверка геометрии» (нажмите на пункт, чтобы увидеть место).");renderGeom();return}
+  setCheckedFlag(cur,true);cur.appr=G.fingerprint(cur.json);cur.apprNote=""}
+ else{setCheckedFlag(cur,false);cur.appr=null;cur.apprNote=""}
+ changed()};
 $("delS").onclick=()=>{if(sel<0)return;snap();shapes().splice(sel,1);sel=-1;selV=-1;changed()};
 $("delV").onclick=()=>{const s=shapes()[sel];if(!s||selV<0||s.points.length<=3)return;snap();s.points.splice(selV,1);selV=-1;changed()};
 
@@ -172,8 +208,22 @@ function download(name,blob){const a=document.createElement("a");a.href=URL.crea
 $("save").onclick=async()=>{if(!cur)return;const t=exportText(cur);const f=new File([t],cur.file,{type:"application/json"});
  if(!cur.json.flags||!cur.json.flags.checked_by_human)msg("Внимание: не стоит галочка «План проверен»");
  download(cur.file,f);msg("Сохранено: "+cur.file+" (в «Загрузки»)")};
-$("zip").onclick=()=>{const ps=Object.values(plans).filter(p=>p.json.flags&&p.json.flags.checked_by_human);if(!ps.length)return alert("Нет планов с галочкой «План проверен».");
- const name=prompt("Имя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве планов: "+ps.length)};
+function verifiedGate(){// fresh re-check of every ticked plan; never trusts the flag or a cached report
+ const ok=[],bad=[];
+ for(const p of Object.values(plans)){if(!isChecked(p))continue;
+  if(syncApproval(p)){bad.push(p.file+": план изменён после проверки");continue}
+  const rep=G.check(p.json);
+  if(rep.errors){setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: проверка геометрии нашла ошибок — "+rep.errors+".";bad.push(p.file+": ошибок геометрии — "+rep.errors)}
+  else ok.push(p)}
+ if(bad.length&&cur){$("checked").checked=isChecked(cur);refreshList();renderGeom()}
+ return {ok,bad}}
+$("zip").onclick=()=>{const {ok,bad}=verifiedGate();
+ if(bad.length)alert("Архив проверенных не сохранён, потому что эти планы не прошли проверку:\n\n"+bad.join("\n")+"\n\nИсправьте ошибки или снимите с них галочку. Чтобы ничего не потерять, можно скачать «Черновик ZIP».");
+ if(bad.length)return;
+ if(!ok.length)return alert("Нет планов с галочкой «План проверен».");
+ const name=prompt("Имя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ok.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве проверенных планов: "+ok.length)};
+$("zipDraft").onclick=()=>{const ps=Object.values(plans).sort((a,b)=>a.file.localeCompare(b.file,undefined,{numeric:true}));if(!ps.length)return alert("Нет открытых планов.");
+ const name=prompt("Имя черновика (это НЕ архив проверенных планов):","kvadrix_draft.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("Черновик: планов в архиве — "+ps.length)};
 const CRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
 function crc32(u){let c=0xffffffff;for(let i=0;i<u.length;i++)c=CRC[(c^u[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
 function makeZip(files){const parts=[],cen=[];let off=0;const enc=new TextEncoder();
@@ -199,6 +249,7 @@ function draw(){raf=0;const d=window.devicePixelRatio||1;ctx.setTransform(1,0,0,
  if(sel>=0){const s=shapes()[sel],p=pts(s);path(p);ctx.fillStyle=COLORS[s.label]+"55";ctx.fill();ctx.strokeStyle="#fff";ctx.lineWidth=3/view.s;ctx.stroke();ctx.strokeStyle=COLORS[s.label];ctx.lineWidth=lw;ctx.stroke();
   const R=9/view.s;if(s.shape_type==="polygon")for(let i=0;i<p.length;i++){const q=p[(i+1)%p.length];dot((p[i][0]+q[0])/2,(p[i][1]+q[1])/2,R*0.7,"#999")}
   p.forEach((q,i)=>dot(q[0],q[1],R,i===selV?"#ff2d55":"#fff"))}
+ drawGeomOverlay();
  if(draft){ctx.beginPath();draft.forEach((q,i)=>i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]));if(mode==="rect"&&draft.length===2){path(pts({shape_type:"rectangle",points:draft}))}
   ctx.strokeStyle=COLORS[curLabel];ctx.lineWidth=2.5/view.s;ctx.stroke();draft.forEach((q,i)=>dot(q[0],q[1],(i===0?11:7)/view.s,i===0?"#ff2d55":"#fff"))}
  ui()}
@@ -259,6 +310,44 @@ cv.addEventListener("wheel",e=>{e.preventDefault();const[sx,sy]=sp(e);if(e.ctrlK
 document.addEventListener("gesturestart",e=>e.preventDefault());
 document.addEventListener("keydown",e=>{if(document.activeElement===$("desc"))return;if((e.metaKey||e.ctrlKey)&&e.key==="z"){$("undo").click();e.preventDefault()}else if(e.key==="Delete"||e.key==="Backspace")$("delS").click();else if(e.key==="Enter")finishPoly();else if(e.key==="Escape"){draft=null;redraw()}});
 resize();ui();
+/* ---------- Live geometry check panel ---------- */
+let geomActive=null,geomTimer=0,geomReport=null,geomFor=null;
+function scheduleCheck(){clearTimeout(geomTimer);geomTimer=setTimeout(renderGeom,250)}
+const SEV_RU={error:"Ошибка",warning:"Предупреждение",review:"Сверить с картинкой"};
+function renderGeom(){clearTimeout(geomTimer);const badge=$("geomBadge"),list=$("geomList"),note=$("geomNote");
+ if(!cur){badge.className="";badge.textContent="Откройте план";list.innerHTML="";note.textContent="";geomReport=null;return}
+ geomReport=G.check(cur.json);geomFor=cur;const r=geomReport;
+ const parts=[];if(r.errors)parts.push("ошибок: "+r.errors);if(r.warnings)parts.push("предупреждений: "+r.warnings);if(r.review)parts.push("сверить: "+r.review);
+ badge.className=r.status;
+ badge.textContent=r.status==="error"?"⛔ "+parts.join(", ")+". Архив проверенных будет закрыт.":r.status==="warning"?"⚠️ Ошибок нет, "+parts.join(", "):r.status==="review"?"ℹ️ Ошибок нет, сверить с картинкой: "+r.review:"✅ Ошибок геометрии нет";
+ note.textContent=(cur.apprNote&&!isChecked(cur))?cur.apprNote:"";
+ if(geomActive&&geomActive.plan!==cur)geomActive=null;
+ list.innerHTML="";
+ r.issues.forEach((it,i)=>{const b=document.createElement("button");b.className="gi "+it.severity+(geomActive&&geomActive.i===i?" act":"");
+  b.textContent=SEV_RU[it.severity]+": "+it.message;b.onclick=()=>focusIssue(i);list.appendChild(b)});
+ redraw()}
+function focusIssue(i){if(!geomReport||geomFor!==cur)renderGeom();const it=geomReport.issues[i];if(!it)return;
+ geomActive={plan:cur,i,it};setMode("sel");
+ const ptsA=[it.point,it.target].filter(q=>Array.isArray(q)&&q.every(Number.isFinite));
+ if(it.segment)for(const q of it.segment)if(Array.isArray(q))ptsA.push(q);
+ if(ptsA.length){const xs=ptsA.map(q=>q[0]),ys=ptsA.map(q=>q[1]);const cx=(Math.min(...xs)+Math.max(...xs))/2,cy=(Math.min(...ys)+Math.max(...ys))/2;
+  const span=Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys),1);
+  const r=cv.getBoundingClientRect();const want=Math.min(r.width,r.height)*0.25;
+  view.s=Math.max(2,Math.min(16,want/Math.max(span,12)));view.x=r.width/2-cx*view.s;view.y=r.height/2-cy*view.s}
+
+ renderGeom()}
+function line(a,b,color,w){ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.strokeStyle=color;ctx.lineWidth=w/view.s;ctx.stroke()}
+function ring(q,color,rad){ctx.beginPath();ctx.arc(q[0],q[1],rad/view.s,0,7);ctx.strokeStyle=color;ctx.lineWidth=3/view.s;ctx.stroke()}
+function drawGeomOverlay(){if(!geomActive||geomActive.plan!==cur)return;const it=geomActive.it;
+ ctx.save();
+ if(Array.isArray(it.axis)&&it.axis.length===2){const[A,B]=it.axis;const dx=B[0]-A[0],dy=B[1]-A[1],L=Math.hypot(dx,dy)||1;const e=6;line([A[0]-dx/L*e,A[1]-dy/L*e],[B[0]+dx/L*e,B[1]+dy/L*e],"#0a84ff",3)}
+ if(Array.isArray(it.segment)&&it.segment.length===2)line(it.segment[0],it.segment[1],"#ff9500",5);
+ if(Array.isArray(it.point)&&Array.isArray(it.target)&&!(Array.isArray(it.axis)))line(it.point,it.target,"#ff9500",4);
+ if(Array.isArray(it.point))ring(it.point,"#ff9500",16);
+ if(Array.isArray(it.target))ring(it.target,"#0a84ff",11);
+ if(Array.isArray(it.point)&&Array.isArray(it.target)&&Array.isArray(it.axis))line(it.point,it.target,"#ff9500",3);
+ ctx.restore()}
+
 // test hook
-window.__kv={get plans(){return plans},get cur(){return cur},get view(){return view},exportText,get sel(){return sel},openPlan};
+window.__kv={get plans(){return plans},get cur(){return cur},get view(){return view},exportText,get sel(){return sel},openPlan,get geomActive(){return geomActive},renderGeom,verifiedGate,fingerprint:j=>G.fingerprint(j)};
 </script></body></html>

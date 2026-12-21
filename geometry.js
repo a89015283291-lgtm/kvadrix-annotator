@@ -1,0 +1,244 @@
+/* Kvadrix local geometry controller. Pure functions, no I/O or mutation. */
+(function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.KvadrixGeometry=api})(typeof globalThis!=='undefined'?globalThis:this,()=>{
+"use strict";
+const EPS=1e-7,TOL=2,STEP=1;
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1]], sub=(a,b)=>[a[0]-b[0],a[1]-b[1]], mul=(a,k)=>[a[0]*k,a[1]*k], dot=(a,b)=>a[0]*b[0]+a[1]*b[1], cross=(a,b)=>a[0]*b[1]-a[1]*b[0], norm=a=>Math.hypot(...a), unit=a=>mul(a,1/norm(a)), dist=(a,b)=>norm(sub(a,b)), mix=(a,b,t)=>add(a,mul(sub(b,a),t)), mid=(a,b)=>mix(a,b,.5);
+const edges=p=>p.map((a,i)=>[a,p[(i+1)%p.length]]);
+const segment=(p,a,b)=>{let d=sub(b,a),t=Math.max(0,Math.min(1,dot(sub(p,a),d)/(dot(d,d)||1))),q=add(a,mul(d,t));return {distance:dist(p,q),point:q}};
+const nearest=(p,poly)=>edges(poly).reduce((min,[a,b])=>{const r=segment(p,a,b);return r.distance<min.distance?r:min},{distance:Infinity,point:null});
+function inside(p,poly){let z=false; for(const [a,b] of edges(poly))if((a[1]>p[1])!==(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0])z=!z;return z}
+function intersects(a,b,c,d){
+ const v=sub(b,a),w=sub(d,c),z=cross(v,w),q=sub(c,a);
+ if(Math.abs(z)<EPS)return Math.abs(cross(q,v))<EPS&&(segment(c,a,b).distance<EPS||segment(d,a,b).distance<EPS||segment(a,c,d).distance<EPS||segment(b,c,d).distance<EPS);
+ const t=cross(q,w)/z,u=cross(q,v)/z;return t>=-EPS&&t<=1+EPS&&u>=-EPS&&u<=1+EPS;
+}
+const polygonArea=p=>edges(p).reduce((s,[a,b])=>s+cross(a,b),0)/2;
+function validate(j){
+ const issues=[],shapes=[];
+ const issue=(code,message,index=null,point=null)=>issues.push({severity:"error",code,message,shape:index,point});
+ if(!j||typeof j!=="object"||Array.isArray(j))return {issues:[{severity:"error",code:"JSON",message:"Нужен объект JSON."}],shapes};
+ const {imageWidth:W,imageHeight:H}=j;
+ if(!Number.isInteger(W)||!Number.isInteger(H)||W<=0||H<=0)issue("DIMENSIONS","Некорректные размеры исходного изображения.");
+ if(typeof j.imagePath!=="string"||!j.imagePath.trim())issue("IMAGE_PATH","Нет имени исходного изображения.");
+ if(!Array.isArray(j.shapes)){issue("SHAPES","Нет массива shapes.");return {issues,shapes}}
+ if(!j.shapes.length)issue("SHAPES","Пустая разметка.");
+ for(const [index,s] of j.shapes.entries()){
+  if(!s||!["wall","door","window","room"].includes(s.label)){issue("LABEL","Неизвестная метка фигуры.",index);continue}
+  const p=s.points;
+  if(!Array.isArray(p)||!p.every(q=>Array.isArray(q)&&q.length===2&&q.every(Number.isFinite))){issue("COORDINATE","Координаты должны быть конечными числами x, y.",index);continue}
+  let poly=p.map(q=>[...q]);
+  if(s.shape_type==="rectangle"&&p.length===2){const [[a,b],[c,d]]=poly;poly=[[a,b],[c,b],[c,d],[a,d]]}
+  else if(s.shape_type!=="polygon"||p.length<3){issue("SHAPE_TYPE","Нужен многоугольник или прямоугольник из двух точек.",index);continue}
+  let invalid=false;
+  for(const q of poly)if(q[0]<-EPS||q[0]>W+EPS||q[1]<-EPS||q[1]>H+EPS){issue("BOUNDS","Вершина за пределами исходного изображения.",index,q);invalid=true}
+  if(edges(poly).some(([a,b])=>dist(a,b)<EPS)){issue("ZERO_EDGE","Две соседние вершины совпадают.",index);invalid=true}
+  const es=edges(poly);
+  for(let a=0;a<es.length;a++)for(let b=a+2;b<es.length;b++){if(a===0&&b===es.length-1)continue;if(intersects(...es[a],...es[b])){issue("SELF_INTERSECTION","Контур самопересекается или касается сам себя.",index,mid(...es[a]));invalid=true;a=es.length;break}}
+  if(Math.abs(polygonArea(poly))<EPS){issue("ZERO_AREA","Контур имеет нулевую площадь.",index);invalid=true}
+  if(!invalid)shapes.push({index,label:s.label,description:s.description||"",poly,edges:edges(poly)});
+ }
+ // Exact duplicates independent of vertex order and direction.
+ const canonical=p=>[p,[...p].reverse()].flatMap(q=>q.map((_,i)=>JSON.stringify([...q.slice(i),...q.slice(0,i)]))).sort()[0];
+ const seen=new Map();
+ for(const s of shapes){const k=s.label+":"+canonical(s.poly);if(seen.has(k))issues.push({severity:"error",code:"DUPLICATE_SHAPE",message:"Фигура дублирует другой контур.",shape:s.index,other:seen.get(k),point:s.poly[0]});else seen.set(k,s.index)}
+ return {issues,shapes}
+}
+function doorAxis(p){
+ if(p.length!==4)return null;
+ const es=edges(p),lengths=es.map(e=>dist(...e));
+ const i=lengths[0]+lengths[2]<lengths[1]+lengths[3]?0:1;
+ const a=es[i],b=es[(i+2)%4],jamb=(lengths[i]+lengths[(i+2)%4])/2,wide=(lengths[(i+1)%4]+lengths[(i+3)%4])/2;
+ if(wide<1.2*jamb||jamb<EPS)return null;
+ const A=mid(...a),B=mid(...b),L=dist(A,B);
+ if(L<2*TOL||Math.abs(dot(unit(sub(a[1],a[0])),unit(sub(b[1],b[0]))))<.8)return null;
+ const u=unit(sub(B,A)),n=[-u[1],u[0]];
+ if(Math.abs(dot(unit(sub(a[1],a[0])),u))>.35||Math.abs(dot(unit(sub(b[1],b[0])),u))>.35)return null;
+ return {A,B,L,u,n,jambs:[a,b],thickness:jamb}
+}
+// Intersection of infinite cross-section p + k*n with polygon boundary. Collinear segments include endpoints.
+function crossings(p,n,poly){
+ const out=[];for(const [a,b] of edges(poly)){
+  const v=sub(b,a),div=cross(n,v),q=sub(a,p);
+  if(Math.abs(div)<EPS){if(Math.abs(cross(q,n))<EPS)out.push(dot(q,n),dot(sub(b,p),n));continue}
+  const s=cross(q,n)/div;if(s>=-EPS&&s<=1+EPS)out.push(cross(q,v)/div);
+ }
+ return out.sort((a,b)=>a-b).filter((v,i,a)=>!i||Math.abs(v-a[i-1])>EPS)
+}
+const pt=(axis,t,k=0)=>add(add(axis.A,mul(axis.u,t)),mul(axis.n,k));
+function samples(a,b,step=STEP){const count=Math.max(1,Math.ceil((b-a)/step));return Array.from({length:count+1},(_,i)=>a+(b-a)*i/count)}
+function nearestShapes(p,shapes){let min={distance:Infinity,point:null,shape:null};for(const s of shapes){const v=nearest(p,s.poly);if(v.distance<min.distance)min={...v,shape:s.index}}return min}
+function run(j,{tolerance=TOL}={}){
+ if(tolerance!==TOL)throw Error("The prototype uses a fixed 2 source-pixel tolerance");
+ const {issues,shapes}=validate(j), openingResults=[],roomResults=[],jambResults=[];
+ const walls=shapes.filter(s=>s.label==="wall"),rooms=shapes.filter(s=>s.label==="room"),openings=shapes.filter(s=>["door","window"].includes(s.label));
+ const addIssue=(severity,code,message,data={})=>issues.push({severity,code,message,...data});
+ const fmt=x=>Number.isFinite(x)?x.toFixed(2):"не найдено";
+ if(!walls.length)addIssue("review","NO_WALLS","Нет валидных стен для проверки сопряжений.");
+ if(!rooms.length)addIssue("review","NO_ROOMS","Нет валидных помещений.");
+ if(!openings.some(s=>s.label==="door"))addIssue("review","NO_DOORS","Двери отсутствуют; подтвердите по оригиналу.");
+ for(const d of openings){
+  const ax=doorAxis(d.poly);
+  if(!ax){addIssue("review","OPENING_AXIS","Нельзя надёжно определить косяки и середину проёма. Уточните форму.",{shape:d.index,point:d.poly[0]});continue}
+  const {A,B,L,u,n,jambs}=ax;
+  // Jamb seams: compare complete jamb sides (not only a centroid).
+  for(const [side,[a,b]] of jambs.entries()){
+   let worst={distance:-1};
+   for(const k of samples(0,1,1/Math.max(1,dist(a,b)))){
+    const p=mix(a,b,k),v=nearestShapes(p,walls);
+    if(v.distance>worst.distance)worst={...v,actual:p};
+   }
+   jambResults.push({opening:d.index,label:d.label,jamb:side,maxPx:Number.isFinite(worst.distance)?worst.distance:null,wall:worst.shape,actual:worst.actual,expected:worst.point});
+   if(worst.distance>TOL+EPS)addIssue("error","JAMB_WALL","Косяк не сопряжён со стеной: "+fmt(worst.distance)+" px. Совместите контуры по всей толщине.",{shape:d.index,other:worst.shape,point:worst.actual,target:worst.point,deviationPx:Number.isFinite(worst.distance)?worst.distance:null});
+  }
+  if(d.label!=="door")continue;
+  // Ignore the 2px endpoint strip where the jamb and returning room edge are indistinguishable.
+  // Add all projected room vertices and both sides of them to catch short local deviations.
+  const pad=Math.min(TOL,L*.1), ts=samples(pad,L-pad);
+  for(const r of rooms)for(const p of r.poly){
+   const t=dot(sub(p,A),u),k=dot(sub(p,A),n);
+   if(Math.abs(k)<ax.thickness*2+TOL&&t>=pad&&t<=L-pad)for(const dt of [-.01,0,.01])if(t+dt>=pad&&t+dt<=L-pad)ts.push(t+dt);
+  }
+  ts.sort((a,b)=>a-b);
+  const data=ts.map(t=>{
+   const c=pt(ax,t), dc=crossings(c,n,d.poly);
+   if(dc.length<2)return null;
+   const lo=dc[0],hi=dc[dc.length-1],expected=(lo+hi)/2;
+   const adjacent=[[],[]];
+   for(const r of rooms){
+    // Room must reach the corresponding wall face, outside the door.
+    for(let side=0;side<2;side++){
+     const face=side?hi:lo,sign=side?1:-1;
+     if(!inside(pt(ax,t,face+sign*3),r.poly))continue;
+     // First boundary encountered walking inward from face+3, even if outside the opening.
+     const ks=crossings(c,n,r.poly).filter(k=>side?k<=face+3+EPS:k>=face-3-EPS);
+     const k=side?ks[ks.length-1]:ks[0];
+     adjacent[side].push({room:r.index,k:Number.isFinite(k)?k:null});
+    }
+   }
+   return {t,c,expected,lo,hi,adjacent}
+  }).filter(Boolean);
+  if(!data.length){addIssue("review","DOOR_SCAN","Не удалось просканировать дверь.",{shape:d.index,point:mid(A,B)});continue}
+  const sides=[];
+  for(let side=0;side<2;side++){
+   const counts=new Map();let multi=0;for(const v of data){if(v.adjacent[side].length>1)multi++;for(const a of v.adjacent[side])counts.set(a.room,(counts.get(a.room)||0)+1)}
+   if(!counts.size){sides.push(null);continue}
+   const [room,count]=[...counts].sort((a,b)=>b[1]-a[1])[0],r=rooms.find(r=>r.index===room);
+   let worst=null,missing=0,dual=0,min=Infinity,max=-Infinity;
+   for(const v of data){
+    const a=v.adjacent[side].find(x=>x.room===room);
+    if(!a||a.k===null){missing++;continue}
+    const signed=a.k-v.expected,deviation=Math.abs(signed);
+    if(a.k<v.lo-TOL||a.k>v.hi+TOL)dual++;
+    min=Math.min(min,signed);max=Math.max(max,signed);
+    if(!worst||deviation>worst.deviationPx)worst={deviationPx:deviation,signedPx:signed,point:pt(ax,v.t,a.k),target:pt(ax,v.t,v.expected)};
+   }
+   const record={side,room,description:r.description,samples:data.length,coverage:count/data.length,missing,multiple:multi,crossesBeyondDoor:dual,minSignedPx:Number.isFinite(min)?min:null,maxSignedPx:Number.isFinite(max)?max:null,...worst};
+   sides.push(record);
+   if(missing||multi||counts.size>1||dual)addIssue("review","DOOR_SIDE_AMBIGUOUS","Неоднозначное примыкание помещения к двери. Проверьте всю ширину проёма.",{shape:d.index,other:room,point:worst?.point??mid(A,B),target:worst?.target,coverage:record.coverage});
+   if(worst&&worst.deviationPx>TOL+EPS)addIssue("error","DOOR_MIDLINE","Граница «"+(r.description||"помещение")+"» отклонена от середины двери на "+fmt(worst.deviationPx)+" px. Перенесите только выделенный участок к синей линии.",{shape:d.index,other:room,...worst,axis:[A,B]});
+  }
+  const attached=sides.filter(Boolean);
+  const same=attached.length===2&&attached[0].room===attached[1].room;
+  if(!attached.length||same)addIssue("review","DOOR_TOPOLOGY",same?"Одна комната обнаружена по обе стороны двери.":"Не найдено ни одного примыкающего помещения.",{shape:d.index,point:mid(A,B)});
+  if(attached.length===1)addIssue("review","ONE_SIDED_DOOR","Помещение найдено только с одной стороны. По оригиналу подтвердите, что это наружный вход.",{shape:d.index,other:attached[0].room,point:mid(A,B)});
+  let mismatch=null;
+  if(attached.length===2&&!same)for(const v of data){const l=v.adjacent[0].find(z=>z.room===sides[0].room),r=v.adjacent[1].find(z=>z.room===sides[1].room);if(l?.k==null||r?.k==null)continue;const delta=r.k-l.k;if(!mismatch||Math.abs(delta)>Math.abs(mismatch.signedPx))mismatch={signedPx:delta,deviationPx:Math.abs(delta),point:pt(ax,v.t,l.k),target:pt(ax,v.t,r.k)}}
+  if(mismatch&&mismatch.deviationPx>TOL+EPS)addIssue("error","DOOR_PAIR","Границы двух помещений "+(mismatch.signedPx>0?"оставляют щель":"перекрываются")+" на "+fmt(mismatch.deviationPx)+" px.",{shape:d.index,other:sides[0].room,other2:sides[1].room,...mismatch,axis:[A,B]});
+  openingResults.push({door:d.index,axis:[A,B],sampleCount:data.length,sides,pair:mismatch});
+ }
+ // Room boundary support: wall or window edge must be within 2px, except valid doorway zones.
+ // A door polygon is only exempted as a geometric zone; its midline/adjacency is checked independently above.
+ const supports=[...walls,...openings.filter(s=>s.label==="window")],doors=openings.filter(s=>s.label==="door");
+ for(const r of rooms){
+  let tested=0,exempt=0,worst=null,badRuns=[];
+  for(const [edge,[a,b]] of r.edges.entries()){
+   let run=null;
+   for(const t of samples(0,1,1/Math.max(1,dist(a,b)))){
+    const p=mix(a,b,t);
+    if(doors.some(d=>inside(p,d.poly)||nearest(p,d.poly).distance<=TOL+EPS)){exempt++;if(run){badRuns.push(run);run=null}continue}
+    tested++;const v=nearestShapes(p,supports);
+    if(!worst||v.distance>worst.distance)worst={...v,actual:p,edge};
+    if(v.distance>TOL+EPS){
+     const reason=supports.some(s=>inside(p,s.poly)&&nearest(p,s.poly).distance>TOL)?"overlap":"gap";
+     if(!run)run={edge,start:p,end:p,worst:{...v,actual:p},reason,count:0};
+     run.end=p;run.count++;if(v.distance>run.worst.distance)run.worst={...v,actual:p};
+    }else if(run){badRuns.push(run);run=null}
+   }
+   if(run)badRuns.push(run);
+  }
+  roomResults.push({room:r.index,description:r.description,tested,exempt,maxPx:worst&&Number.isFinite(worst.distance)?worst.distance:null,badRuns:badRuns.map(v=>({edge:v.edge,start:v.start,end:v.end,reason:v.reason,samples:v.count,deviationPx:Number.isFinite(v.worst.distance)?v.worst.distance:null,point:v.worst.actual,target:v.worst.point,other:v.worst.shape}))});
+  if(!tested)addIssue("review","NO_ROOM_WALL_TEST","Нет проверенных участков сопряжения комнаты со стеной/окном.",{shape:r.index,point:r.poly[0]});
+  for(const v of badRuns)addIssue("error","ROOM_WALL","Граница «"+(r.description||"помещение")+"» "+(v.reason==="overlap"?"заходит в стену":"не доходит до стены/окна")+" на "+fmt(v.worst.distance)+" px.",{shape:r.index,other:v.worst.shape,point:v.worst.actual,target:v.worst.point,deviationPx:Number.isFinite(v.worst.distance)?v.worst.distance:null,segment:[v.start,v.end]});
+ }
+ // Obstructions: a wall edge inside a room/opening by more than 2px, or vice versa.
+ // An unmodelled column may be intentional; room/wall overlap still needs confirmation.
+ for(const r of [...rooms,...openings]){
+  let worst=null;
+  for(const w of walls)for(const [a,b] of [[r,w],[w,r]])for(const [p,q] of a.edges){
+   // Bounding box pruning for long wall edges (still sample at <=1 px if relevant).
+   const xs=b.poly.map(z=>z[0]),ys=b.poly.map(z=>z[1]);
+   if(Math.max(p[0],q[0])<Math.min(...xs)||Math.min(p[0],q[0])>Math.max(...xs)||Math.max(p[1],q[1])<Math.min(...ys)||Math.min(p[1],q[1])>Math.max(...ys))continue;
+   for(const t of samples(0,1,1/Math.max(1,dist(p,q)))){
+    const x=mix(p,q,t);if(!inside(x,b.poly))continue;
+    const v=nearest(x,b.poly);if(!worst||v.distance>worst.distance)worst={...v,actual:x,wall:w.index};
+   }
+  }
+  if(worst&&worst.distance>TOL+EPS)addIssue(r.label==="room"?"review":"error",r.label==="room"?"WALL_ROOM_OBSTRUCTION":"WALL_IN_OPENING",r.label==="room"?"Стена заходит в помещение или находится внутри него. Проверьте колонну/выступ по оригиналу.":"Стена перекрывает проём более чем на 2 px.",{shape:r.index,other:worst.wall,point:worst.actual,target:worst.point,deviationPx:worst.distance});
+ }
+ // Deep overlap of distinct rooms; near shared edges <=2px is tolerated.
+ for(let i=0;i<rooms.length;i++)for(let k=i+1;k<rooms.length;k++){
+  let worst=null;const a=rooms[i],b=rooms[k];
+  for(const [r,s] of [[a,b],[b,a]])for(const [p,q] of r.edges)for(const t of samples(0,1,1/Math.max(1,dist(p,q)))){
+   const x=mix(p,q,t);if(!inside(x,s.poly))continue;const v=nearest(x,s.poly);if(!worst||v.distance>worst.distance)worst={...v,actual:x,room:r.index,other:s.index};
+  }
+  if(worst&&worst.distance>TOL+EPS)addIssue("error","ROOM_OVERLAP","Помещения перекрываются более чем на 2 px.",{shape:worst.room,other:worst.other,point:worst.actual,target:worst.point,deviationPx:worst.distance});
+ }
+ const errors=issues.filter(x=>x.severity==="error").length,review=issues.length-errors;
+ return {version:"0.1.0",tolerancePx:TOL,sampleStepPx:STEP,imagePath:j?.imagePath??null,checkedByHuman:j?.flags?.checked_by_human===true,geometryStatus:errors?"FAIL":review?"REVIEW":"PASS",eligibleForAutomaticExport:false,exportGate:errors?"BLOCK_ERROR":review?"BLOCK_REVIEW":j?.flags?.checked_by_human!==true?"BLOCK_HUMAN":"AWAIT_ORIGINAL_VERIFICATION",errors,review,issues,doors:openingResults,jambs:jambResults,rooms:roomResults};
+}
+
+/* ---- Editor integration layer: severity bands, Russian texts, approval fingerprint ----
+   TOL (2 px) stays the prototype tolerance. Distance-based deviations in (2; 2.5] px become
+   non-blocking "warning"s; above 2.5 px they stay blocking "error"s. See README-geometry.md. */
+const WARN_MAX=2.5;
+const DISTANCE_CODES=new Set(["DOOR_MIDLINE","DOOR_PAIR","JAMB_WALL","ROOM_WALL","WALL_IN_OPENING"]);
+const RU_REVIEW={ONE_SIDED_DOOR:"Помещение есть только с одной стороны двери. Если это наружный вход — всё в порядке; если нет — проверьте, не потеряно ли помещение.",
+ OPENING_AXIS:"Не удалось надёжно определить косяки проёма (необычная форма). Проверьте проём по картинке.",
+ DOOR_SIDE_AMBIGUOUS:"Неоднозначное примыкание помещения к двери. Проверьте всю ширину проёма.",
+ DOOR_TOPOLOGY:"Не найдено помещений у двери или одна комната с обеих сторон. Проверьте по картинке.",
+ DOOR_SCAN:"Не удалось проверить дверь. Проверьте её по картинке.",
+ NO_WALLS:"На плане нет стен.",NO_ROOMS:"На плане нет помещений.",NO_DOORS:"На плане нет дверей. Проверьте по картинке.",
+ NO_ROOM_WALL_TEST:"Не удалось проверить сопряжение помещения со стенами.",
+ WALL_ROOM_OBSTRUCTION:"Стена заходит внутрь помещения. Если это колонна или выступ на плане — всё в порядке."};
+function classify(rep){
+ const issues=rep.issues.map(it=>{
+  const o=Object.assign({},it);
+  if(o.severity==="error"&&DISTANCE_CODES.has(o.code)&&Number.isFinite(o.deviationPx)&&o.deviationPx<=WARN_MAX+EPS)
+   o.severity="warning";
+  if(o.severity==="review"&&RU_REVIEW[o.code])o.message=RU_REVIEW[o.code];
+  if(o.severity==="warning"&&Number.isFinite(o.deviationPx))o.message=o.message.replace(/\.$/,"")+" — пограничное отклонение: чуть больше допуска 2 px (не больше 2,5 px), экспорт не блокирует.";
+  return o;
+ });
+ const errors=issues.filter(x=>x.severity==="error").length, warnings=issues.filter(x=>x.severity==="warning").length, review=issues.filter(x=>x.severity==="review").length;
+ const order={error:0,warning:1,review:2};
+ issues.sort((a,b)=>order[a.severity]-order[b.severity]);
+ return {status:errors?"error":warnings?"warning":review?"review":"ok",errors,warnings,review,issues,tolerancePx:TOL,warnMaxPx:WARN_MAX};
+}
+function check(j){let rep;try{rep=run(j)}catch(e){rep={issues:[{severity:"error",code:"INTERNAL",message:"Проверка не смогла обработать файл: "+e.message}]}}return classify(rep)}
+// Deterministic 64-bit fingerprint (two FNV-1a streams) of everything except flags.checked_by_human and imageData.
+function canonical(v){
+ if(v===null||typeof v!=="object"){const s=JSON.stringify(v);return s===undefined?"null":s}
+ if(Array.isArray(v))return "["+v.map(canonical).join(",")+"]";
+ return "{"+Object.keys(v).sort().map(k=>JSON.stringify(k)+":"+canonical(v[k])).join(",")+"}";
+}
+function approvalContent(j){
+ if(!j||typeof j!=="object"||Array.isArray(j))return canonical(j);
+ const o={};for(const k of Object.keys(j)){if(k==="imageData")continue;
+  if(k==="flags"){const f=j.flags;if(f&&typeof f==="object"&&!Array.isArray(f)){const g={};for(const q of Object.keys(f))if(q!=="checked_by_human")g[q]=f[q];o.flags=g}else o.flags=f}else o[k]=j[k]}
+ return canonical(o);
+}
+function fnv(str,seed){let h=seed>>>0;for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);h^=c&255;h=Math.imul(h,16777619)>>>0;h^=c>>>8;h=Math.imul(h,16777619)>>>0}return h>>>0}
+function fingerprint(j){const s=approvalContent(j);return fnv(s,0x811c9dc5).toString(16).padStart(8,"0")+fnv(s,0x01000193^0x811c9dc5).toString(16).padStart(8,"0")}
+
+return {run,validate,doorAxis,nearest,inside,segment,check,classify,fingerprint,TOL,WARN_MAX};
+});
