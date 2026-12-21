@@ -48,12 +48,18 @@ button.draft{background:#4a4a4a;border-style:dashed}
 #sourceForm button{white-space:normal}
 #descBlind{font-size:13px;color:#ffd60a;line-height:1.3;margin:2px 0}
 #descBlind[hidden]{display:none}
+#ioStatus{font-size:13px;line-height:1.35;white-space:pre-line;background:#1f3a2a;border-radius:8px;padding:6px 8px;margin:4px 0;overflow-wrap:anywhere}
+#ioStatus.bad{background:#5a3a12}
+#ioStatus[hidden]{display:none}
 </style></head><body>
 <div id="app">
 <div id="side">
  <label class="btn ok" for="fi">📂 Открыть файлы / архив</label>
  <input id="fi" type="file" multiple accept=".json,.jpg,.jpeg,.png,.zip,image/*,application/json,application/zip" style="display:none">
+ <label class="btn" for="fdir">📁 Открыть папку (с подпапками)</label>
+ <input id="fdir" type="file" multiple webkitdirectory directory style="display:none">
  <select id="plan"></select>
+ <div id="ioStatus" role="status" hidden></div>
  <div class="row"><button id="prev">◀ Пред.</button><button id="next">След. ▶</button></div>
  <h3>Проверка геометрии</h3>
  <div id="sourceArea" hidden>
@@ -106,7 +112,7 @@ const RU={wall:"стена",door:"дверь",window:"окно",room:"помещ
 const $=id=>document.getElementById(id);
 const cv=$("cv"),ctx=cv.getContext("2d");
 let plans={};      // name -> {json, orig(text), img, imgFile, dirty, undo:[]}
-let imgs={};       // filename -> blob url
+let imgs={};       // relative path -> blob url
 let cur=null,sel=-1,selV=-1,mode="sel",curLabel="wall",draft=null,hidden={};
 let view={s:1,x:0,y:0};
 const LS="kvadrix-annot:";
@@ -123,26 +129,126 @@ function py(v){if(v===null)return"null";if(v===true)return"true";if(v===false)re
  if(Array.isArray(v))return"["+v.map(py).join(", ")+"]";
  return"{"+Object.keys(v).map(k=>pyStr(k)+": "+py(v[k])).join(", ")+"}"}
 
-/* ---------- Loading files (incl. zip) ---------- */
-$("fi").onchange=async e=>{const fs=[...e.target.files];e.target.value="";const prevName=cur?cur.name:null;let n=0;
- for(const f of fs){const nm=f.name.toLowerCase();
-  if(nm.endsWith(".zip")){try{const ents=await readZip(await f.arrayBuffer());for(const en of ents)n+=await addFile(en.name,en.data)}catch(err){alert("Не удалось открыть архив: "+err.message)}}
-  else n+=await addFile(f.name,f)}
+/* ---------- Loading files (incl. zip) ----------
+   Plans and images are keyed by their NORMALISED RELATIVE PATH (folder/plan.json), never by the bare file name,
+   so plans with the same file name in different folders never overwrite each other (import, storage, export). */
+function normPath(p){p=String(p||"").replace(/\\/g,"/").replace(/^\/+/,"");const out=[];
+ for(const seg of p.split("/")){if(!seg||seg===".")continue;if(seg===".."){out.pop();continue}out.push(seg)}return out.join("/")}
+function baseName(p){p=normPath(p);return p.slice(p.lastIndexOf("/")+1)}
+function dirName(p){p=normPath(p);const i=p.lastIndexOf("/");return i<0?"":p.slice(0,i)}
+function joinPath(d,b){return d?d+"/"+b:b}
+function stripJson(p){return p.replace(/\.json$/i,"")}
+function isJunk(p){p=normPath(p);const parts=p.split("/");if(parts.some(x=>x==="__MACOSX"))return true;const b=parts[parts.length-1]||"";
+ return !b||b.startsWith(".")||/^(thumbs\.db|desktop\.ini)$/i.test(b)}
+function isPlanJsonName(b){const l=b.toLowerCase();return l.endsWith(".json")&&l!=="sources.json"&&l!=="raw.json"}
+function escHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+async function bytesOf(blob){return blob instanceof Blob?new Uint8Array(await blob.arrayBuffer()):new Uint8Array(blob)}
+function sameBytes(a,b){if(!a||!b||a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;return true}
+function freeName(path,taken){// "a/plan.json" -> "a/plan (2).json" (first free)
+ const d=dirName(path),b=baseName(path),m=b.match(/^(.*?)(\.[^.]*)$/),stem=m?m[1]:b,ext=m?m[2]:"";
+ for(let n=2;;n++){const c=joinPath(d,stem+" ("+n+")"+ext);if(!taken(c))return c}}
+let batch=null; // import statistics of the current load
+let importBusy=false;
+$("fdir").onchange=e=>$("fi").onchange(e);
+$("fi").onchange=async e=>{const fs=[...e.target.files];e.target.value="";
+ if(importBusy){alert("Дождитесь окончания предыдущей загрузки.");return}
+ importBusy=true;try{await importFiles(fs)}finally{importBusy=false}};
+async function importFiles(fs){const prevName=cur?cur.name:null;
+ batch={imgSeen:new Map(),ambiguous:new Set(),plansFound:0,plansLoaded:0,images:0,renamed:[],replaced:[],kept:[],bad:[],zipErr:[],ignored:0,touched:new Set()};
+ const items=[];// {path, blob, zip:bool}
+ for(const f of fs){
+  if(/\.zip$/i.test(f.name)){try{const r=await readZip(await f.arrayBuffer());for(const en of r.entries)items.push({path:en.name,blob:en.data,zip:true});
+     for(const sk of r.skipped)if(isPlanJsonName(baseName(sk))&&!isJunk(sk)){batch.plansFound++;batch.bad.push(normPath(sk)+": не удалось распаковать (неподдерживаемое сжатие)")}}
+   catch(err){batch.zipErr.push(f.name+": "+err.message)}}
+  else items.push({path:normPath(f.webkitRelativePath||f.name),blob:f,zip:false})}
+ // Images first, then JSON: the result does not depend on the order of selection.
+ const imgsIn=[],jsonIn=[];
+ for(const it of items){it.path=normPath(it.path);const b=baseName(it.path),low=b.toLowerCase();
+  if(isJunk(it.path)){batch.ignored++;continue}
+  if(/\.(jpe?g|png)$/.test(low))imgsIn.push(it);
+  else if(low.endsWith(".json"))jsonIn.push(it);
+  else batch.ignored++}
+ for(const it of imgsIn)await addImage(it.path,it.blob);
+ for(const it of jsonIn)await addJson(it.path,it.blob);
+ // Re-resolve images of plans whose image was not found yet (e.g. image loaded in an earlier batch under another path).
+ for(const p of Object.values(plans))if(!p.imgKey){const k=resolveImg(p);if(k){p.imgKey=k;loadImg(p)}}
  refreshList();
  if(prevName&&plans[prevName])openPlan(prevName);
- else if(!cur){const k=Object.keys(plans).sort()[0];if(k)openPlan(k)}
- else redraw();
- msg("Загружено файлов: "+n)};
-async function addFile(path,blob){const base=path.split("/").pop();if(!base||base.startsWith("."))return 0;const low=base.toLowerCase();
- if(/\.(jpe?g|png)$/.test(low)){const b=blob instanceof Blob?blob:new Blob([blob],{type:low.endsWith("png")?"image/png":"image/jpeg"});if(imgs[base])try{URL.revokeObjectURL(imgs[base])}catch(_){}imgs[base]=URL.createObjectURL(b);
-  for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base){p.img=null;p.pix=null;p.sources=null;if(p===cur)$("sourceValue").value="";p.ack=null;p.appr=null;
-    setCheckedFlag(p,false);p.apprNote="Картинка загружена заново. Проверьте план ещё раз.";loadImg(p)}return 1}
- if(low.endsWith(".json")&&low!="sources.json"&&low!="raw.json"){const text=blob instanceof Blob?await blob.text():new TextDecoder().decode(blob);
-  let j;try{j=JSON.parse(text)}catch(e){return 0}if(!j||!Array.isArray(j.shapes)||!("imagePath" in j))return 0;
-  const name=base.replace(/\.json$/i,"");const p={name,file:base,orig:text,json:j,img:null,undo:[],dirty:false,fileJson:j};
-  const saved=localStorage.getItem(LS+base);
-  if(saved&&saved!==text){try{const sj=JSON.parse(saved);if(confirm("Для "+base+" есть несохранённая в файл работа из прошлого раза. Продолжить с неё?\n(Отмена — открыть исходный файл)")){p.json=sj;p.dirty=true}else localStorage.removeItem(LS+base)}catch(e){}}
-  initApproval(p);plans[name]=p;loadImg(p);return 1}return 0}
+ else if(!cur){const k=Object.keys(plans).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}))[0];if(k)openPlan(k)}
+ else {syncApproval(cur);$("checked").checked=isChecked(cur);redraw();renderGeom()}
+ showImportReport(batch);batch=null}
+function showImportReport(b){const lines=[];const warn=[];
+ if(b.plansFound||b.plansLoaded)lines.push("Загружено планов: "+b.plansLoaded+" из "+b.plansFound);
+ if(b.images)lines.push("Загружено картинок: "+b.images);
+ if(!b.plansFound&&!b.images&&!b.zipErr.length)lines.push("Не найдено планов (JSON) или картинок.");
+ if(b.renamed.length)warn.push("Одинаковый путь у разных файлов — чтобы ничего не потерять, файлы загружены под отдельными именами:\n"+b.renamed.join("\n"));
+ if(b.replaced.length)warn.push("Загружены заново (прежняя версия заменена, проверка сброшена):\n"+b.replaced.join("\n"));
+ if(b.kept.length)warn.push("Уже были открыты, оставлены без изменений (вместе с вашими правками):\n"+b.kept.join("\n"));
+ if(b.bad.length)warn.push("Не удалось прочитать как план:\n"+b.bad.join("\n"));
+ if(b.zipErr.length)warn.push("Не удалось открыть архив:\n"+b.zipErr.join("\n"));
+ const noImg=Object.values(plans).filter(p=>!p.imgKey).map(p=>p.path);
+ if(noImg.length)warn.push("Нет картинки для планов: "+noImg.join(", "));
+ const serious=!!(b.renamed.length||b.replaced.length||b.bad.length||b.zipErr.length);
+ const txt=lines.join(". ")+(warn.length?"\n\n⚠ "+warn.join("\n\n"):"");
+ const el=$("ioStatus");el.textContent=txt;el.hidden=false; msg(lines.join(". ")||"Готово");
+ el.classList.toggle("bad",serious||b.plansLoaded<b.plansFound);
+ if(serious||b.plansLoaded<b.plansFound)alert(txt)}
+async function addImage(path,blob){const b=blob instanceof Blob?blob:new Blob([blob],{type:/\.png$/i.test(path)?"image/png":"image/jpeg"});
+ const bytes=new Uint8Array(await b.arrayBuffer());
+ if(batch.imgSeen.has(path)&&!sameBytes(batch.imgSeen.get(path),bytes)){// two DIFFERENT images with the same path in ONE load -> keep both, attach neither automatically
+  const np=freeName(path,c=>!!imgs[c]||batch.imgSeen.has(c));
+  batch.renamed.push(path+" (картинка) → "+np+" — разные картинки с одинаковым именем; планы к ним автоматически не привязаны. Загрузите папку кнопкой «Открыть папку» или ZIP, чтобы сохранились подпапки");
+  imgs[np]=URL.createObjectURL(b);imgBytes[np]=bytes;batch.imgSeen.set(np,bytes);batch.images++;batch.ambiguous.add(path);ambImg.add(path);
+  for(const p of Object.values(plans))if(p.imgKey===path)resetPlanImage(p,null);
+  return}
+ if(!batch.imgSeen.has(path))ambImg.delete(path);// a single image for this path in this load resolves earlier ambiguity
+ batch.imgSeen.set(path,bytes);
+ if(imgs[path]){// re-loaded image (even identical) -> affected plans must be checked again
+  try{URL.revokeObjectURL(imgs[path])}catch(_){}batch.replaced.push(path+" (картинка)")}
+ imgs[path]=URL.createObjectURL(b);imgBytes[path]=bytes;batch.images++;
+ const replaced=batch.replaced.some(x=>x===path+" (картинка)");
+ for(const p of Object.values(plans)){const k=resolveImg(p);
+  if(k!==p.imgKey||(replaced&&p.imgKey===path))resetPlanImage(p,k)}}
+function resetPlanImage(p,k){// forget the old picture and every confirmation that depended on it
+ p.imgKey=k;p.img=null;p.pix=null;p.sources=null;p.reveal=null;if(p===cur)$("sourceValue").value="";p.ack=null;
+ const had=!!p.appr||isChecked(p);p.appr=null;
+ if(isChecked(p))setCheckedFlag(p,false);
+ if(had)p.apprNote="Картинка загружена заново. Проверьте план ещё раз.";
+ if(k)loadImg(p)}
+async function addJson(path,blob){const b=baseName(path);
+ if(!isPlanJsonName(b))return;
+ batch.plansFound++;
+ const bytes=await bytesOf(blob);const text=new TextDecoder().decode(bytes);
+ let j;try{j=JSON.parse(text.replace(/^\uFEFF/,""))}catch(e){batch.bad.push(path+": файл повреждён (не JSON)");return}
+ if(!j||typeof j!=="object"||!Array.isArray(j.shapes)||!("imagePath" in j)){batch.bad.push(path+": это не план разметки (нет shapes/imagePath)");return}
+ let key=stripJson(path);
+ if(plans[key]){const old=plans[key];
+  if(batch.touched.has(key)){// two different files with the same path in ONE load
+   if(sameBytes(old.srcBytes,bytes)&&!old.dirty){batch.plansLoaded++;return}
+   const np=freeName(path,c=>!!plans[stripJson(c)]);batch.renamed.push(path+" → "+np);path=np;key=stripJson(np)}
+  else if(old.dirty){// never silently drop unsaved work
+   if(confirm("План "+path+" уже открыт и в нём есть несохранённые в файл правки.\n\nОК — заменить его новым файлом (правки будут потеряны).\nОтмена — оставить открытый план и загрузить новый файл отдельно.")){batch.replaced.push(path)}
+   else{const np=freeName(path,c=>!!plans[stripJson(c)]);batch.renamed.push(path+" → "+np);path=np;key=stripJson(np)}}
+  else batch.replaced.push(path)}
+ const name=key;const p={name,file:path,path,orig:text,srcBytes:bytes,json:j,img:null,imgKey:null,undo:[],dirty:false,fileJson:j};
+ const saved=localStorage.getItem(LS+path);
+ if(saved&&saved!==text){try{const sj=JSON.parse(saved);if(confirm("Для "+path+" есть несохранённая в файл работа из прошлого раза. Продолжить с неё?\n(Отмена — открыть исходный файл)")){p.json=sj;p.dirty=true}else localStorage.removeItem(LS+path)}catch(e){}}
+ else if(!saved&&!path.includes("/")){// drafts saved by older versions under the bare file name (same key for root files)
+ }
+ if(plans[key]&&plans[key]===cur){cur=null}
+ initApproval(p);plans[key]=p;batch.touched.add(key);batch.plansLoaded++;
+ p.imgKey=resolveImg(p);if(p.imgKey)loadImg(p)}
+/* Which loaded image belongs to plan p:
+   1) same folder as the plan + file name from imagePath;  2) imagePath as a path relative to the plan folder, then as a full relative path;
+   3) bare file name — only if exactly ONE loaded image has that name (never a foreign image from another folder). */
+function resolveImg(p){const ip=normPath(String(p.json.imagePath||""));if(!ip)return null;const ib=baseName(ip),d=dirName(p.path||p.file);
+ const ok=k=>!!imgs[k]&&!ambImg.has(k);
+ const same=joinPath(d,ib);if(imgs[same])return ok(same)?same:null;
+ const rel=joinPath(d,ip);if(imgs[rel])return ok(rel)?rel:null;
+ if(imgs[ip])return ok(ip)?ip:null;
+ const m=Object.keys(imgs).filter(k=>baseName(k)===ib);return m.length===1&&ok(m[0])?m[0]:null}
+let imgBytes={};
+let ambImg=new Set();// image paths that got two different images in one load   // relative path -> bytes (to detect identical re-loads)
 /* ---------- Approval (checked_by_human) tied to a content fingerprint ----------
    p.appr = fingerprint of the content at the moment the plan was approved (loaded as checked, or the box was ticked). It is kept after an automatic reset, so undo back to exactly the approved content restores the tick.
    Any later change of geometry/labels/descriptions makes the fingerprint differ -> the tick is removed. */
@@ -160,7 +266,7 @@ function syncApproval(p){if(!p)return false;
  if(p.appr&&G.fingerprint(p.json)===p.appr)return false;
  setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: после проверки план был изменён. Проверьте его снова.";
  if(p===cur)$("checked").checked=false;return true}
-function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{if(imgs[p.json.imagePath.split("/").pop()]!==u)return;p.img=im;p.pix=null;if(isChecked(p))enforceVerifiedState(p);refreshList();if(cur===p){$("checked").checked=isChecked(cur);fit();}scheduleCheck();};im.src=u}
+function loadImg(p){const k=p.imgKey;const u=k?imgs[k]:null;if(!u)return;const im=new Image();im.onerror=()=>{if(p.imgKey===k){p.img=null;p.imgBroken=true;refreshList();if(cur===p)renderGeom()}};im.onload=()=>{if(p.imgKey!==k||imgs[k]!==u)return;p.imgBroken=false;p.img=im;p.pix=null;if(isChecked(p))enforceVerifiedState(p);refreshList();if(cur===p){$("checked").checked=isChecked(cur);fit();}scheduleCheck();};im.src=u}
 const IC=window.KvadrixImageCheck;
 function pixelsOf(p){if(!p||!p.img)return null;if(p.pix)return p.pix;
  const w=p.img.naturalWidth,h=p.img.naturalHeight;const c=document.createElement("canvas");c.width=w;c.height=h;const x=c.getContext("2d",{willReadFrequently:true});x.drawImage(p.img,0,0);
@@ -280,17 +386,17 @@ function fullCheck(p){const rep=G.check(p.json);
  rep.status=rep.errors?"error":rep.warnings?"warning":rep.review?"review":"ok";
  rep.needsAck=rep.warnings>0;rep.acked=!rep.needsAck||p.ack===G.fingerprint(p.json);
  return rep}
-async function readZip(buf){const dv=new DataView(buf),u8=new Uint8Array(buf);let e=buf.byteLength-22;
+async function readZip(buf){const skipped=[];const dv=new DataView(buf),u8=new Uint8Array(buf);let e=buf.byteLength-22;
  while(e>=0&&dv.getUint32(e,true)!==0x06054b50)e--;if(e<0)throw new Error("не zip");
  const cnt=dv.getUint16(e+10,true);let o=dv.getUint32(e+16,true);const out=[];
  for(let i=0;i<cnt;i++){const meth=dv.getUint16(o+10,true),csz=dv.getUint32(o+20,true),nl=dv.getUint16(o+28,true),xl=dv.getUint16(o+30,true),cl=dv.getUint16(o+32,true),lo=dv.getUint32(o+42,true);
   const name=new TextDecoder().decode(u8.subarray(o+46,o+46+nl));o+=46+nl+xl+cl;if(name.endsWith("/"))continue;
   const low=name.toLowerCase();if(!/\.(json|jpe?g|png)$/.test(low))continue;
   const ds=lo+30+dv.getUint16(lo+26,true)+dv.getUint16(lo+28,true);const raw=u8.slice(ds,ds+csz);let data;
-  if(meth===0)data=raw;else if(meth===8){data=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer())}else continue;
-  out.push({name,data})}return out}
+  if(meth===0)data=raw;else if(meth===8){data=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer())}else{skipped.push(name);continue}
+  out.push({name,data})}return {entries:out,skipped}}
 function refreshList(){const s=$("plan");const ks=Object.keys(plans).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
- s.innerHTML=ks.map(k=>`<option value="${k}">${plans[k].json.flags&&plans[k].json.flags.checked_by_human?"✅ ":plans[k].dirty?"✏️ ":""}${k}${plans[k].img?"":" (нет картинки)"}</option>`).join("");if(cur)s.value=cur.name}
+ s.innerHTML=ks.map(k=>`<option value="${escHtml(k)}">${plans[k].json.flags&&plans[k].json.flags.checked_by_human?"✅ ":plans[k].dirty?"✏️ ":""}${escHtml(k)}${plans[k].img?"":" (нет картинки)"}</option>`).join("");if(cur)s.value=cur.name}
 $("plan").onchange=e=>openPlan(e.target.value);
 function step(d){const ks=[...$("plan").options].map(o=>o.value);const i=ks.indexOf(cur&&cur.name);const k=ks[i+d];if(k)openPlan(k)}
 $("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
@@ -372,11 +478,26 @@ function enforceVerifiedState(p){if(!p)return {ok:false,rep:null,stripped:false}
  return {ok:isChecked(p)&&!rep.errors&&rep.acked,rep,stripped:false}}
 $("save").onclick=async()=>{if(!cur)return;
  const {stripped}=enforceVerifiedState(cur);
- const t=exportText(cur);const f=new File([t],cur.file,{type:"application/json"});
- download(cur.file,f);
- if(stripped)msg("Сохранено как черновик (checked_by_human снята — план не прошёл проверку): "+cur.file);
- else if(!isChecked(cur))msg("Сохранено без галочки «План проверен»: "+cur.file);
- else msg("Сохранено: "+cur.file+" (в «Загрузки»)")};
+ const t=exportText(cur);const dn=downloadName(cur.path||cur.file);const f=new File([t],dn,{type:"application/json"});
+ download(dn,f);
+ if(stripped)msg("Сохранено как черновик (checked_by_human снята — план не прошёл проверку): "+dn);
+ else if(!isChecked(cur))msg("Сохранено без галочки «План проверен»: "+dn);
+ else msg("Сохранено: "+dn+" (в «Загрузки»)")};
+// A single downloaded file cannot carry folders: "a/plan.json" is saved as "a__plan.json" so plans with the same name from different folders stay distinct in «Загрузки».
+function downloadName(path){return String(path).replace(/\\/g,"/").split("/").filter(Boolean).join("__")}
+function planPath(p){return p.path||p.file}
+/* Build a ZIP and verify it BEFORE download: every entry name unique, entry count == number of plans, and each entry readable back with identical bytes. */
+async function buildCheckedZip(ps){const files=ps.map(p=>({name:planPath(p),data:new TextEncoder().encode(exportText(p))}));
+ const names=files.map(f=>f.name);
+ if(new Set(names).size!==names.length)return {err:"в архиве оказались бы одинаковые имена файлов: "+names.join(", ")};
+ const blob=makeZip(files);let back;
+ try{back=await readZip(await blob.arrayBuffer())}catch(e){return {err:"не удалось проверить собранный архив: "+e.message}}
+ const got=back.entries.map(e=>e.name);
+ if(got.length!==ps.length||new Set(got).size!==got.length||got.some((n,i)=>n!==names[i]))return {err:"проверка собранного архива не прошла: файлов "+got.length+", ожидалось "+ps.length+", список: "+got.join(", ")};
+ for(let i=0;i<files.length;i++){const a=back.entries[i].data,b=files[i].data;if(a.length!==b.length||a.some((v,k)=>v!==b[k]))return {err:"содержимое "+names[i]+" в архиве повреждено"}}
+ return {blob,names}}
+function exportSummary(n){const total=Object.keys(plans).length;return n<total?"Выгружено "+n+" из "+total+" планов":"Выгружено планов: "+n+" из "+total}
+function setIo(t,bad){const el=$("ioStatus");el.textContent=t;el.hidden=false;el.classList.toggle("bad",!!bad)}
 function verifiedGate(){// fresh re-check of every ticked plan; never trusts the flag or a cached report
  const ok=[],bad=[];
  for(const p of Object.values(plans)){if(!isChecked(p))continue;
@@ -391,12 +512,18 @@ $("zip").onclick=()=>{const {ok,bad}=verifiedGate();
  if(bad.length)alert("Архив проверенных не сохранён, потому что эти планы не прошли проверку:\n\n"+bad.join("\n")+"\n\nИсправьте ошибки или снимите с них галочку. Чтобы ничего не потерять, можно скачать «Черновик ZIP».");
  if(bad.length)return;
  if(!ok.length)return alert("Нет планов с галочкой «План проверен».");
- const list=ok.map(p=>p.file).sort((a,b)=>a.localeCompare(b,undefined,{numeric:true})).join(", ");
- const name=prompt("В архив проверенных войдут ("+ok.length+"): "+list+"\n\nИмя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ok.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве проверенных планов: "+ok.length)};
-$("zipDraft").onclick=()=>{const ps=Object.values(plans).sort((a,b)=>a.file.localeCompare(b.file,undefined,{numeric:true}));if(!ps.length)return alert("Нет открытых планов.");
+ ok.sort((a,b)=>planPath(a).localeCompare(planPath(b),undefined,{numeric:true}));
+ const list=ok.map(planPath).join(", ");
+ const total=Object.keys(plans).length;
+ const name=prompt("В архив проверенных войдут ("+ok.length+" из "+total+"): "+list+"\n\nИмя архива:","kvadrix_test.zip");if(!name)return;
+ buildCheckedZip(ok).then(r=>{if(r.err){alert("Архив проверенных НЕ сохранён: "+r.err+".\nНичего не скачано, чтобы не потерять планы.");setIo("Архив не сохранён: "+r.err,true);return}
+  download(name.endsWith(".zip")?name:name+".zip",r.blob);const t="Архив проверенных: "+exportSummary(ok.length)+". Файлы: "+r.names.join(", ");msg(t);setIo(t,ok.length<total)})};
+$("zipDraft").onclick=()=>{const ps=Object.values(plans).sort((a,b)=>planPath(a).localeCompare(planPath(b),undefined,{numeric:true}));if(!ps.length)return alert("Нет открытых планов.");
  for(const p of ps)enforceVerifiedState(p);
- const list=ps.map(p=>p.file+(isChecked(p)?" ✓":"")).join(", ");
- const name=prompt("В черновик войдут ("+ps.length+"): "+list+"\n\nИмя черновика (это НЕ архив проверенных планов):","kvadrix_draft.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("Черновик: планов в архиве — "+ps.length)};
+ const list=ps.map(p=>planPath(p)+(isChecked(p)?" ✓":"")).join(", ");
+ const name=prompt("В черновик войдут ("+ps.length+"): "+list+"\n\nИмя черновика (это НЕ архив проверенных планов):","kvadrix_draft.zip");if(!name)return;
+ buildCheckedZip(ps).then(r=>{if(r.err){alert("Черновик НЕ сохранён: "+r.err+".\nНичего не скачано, чтобы не потерять планы.");setIo("Черновик не сохранён: "+r.err,true);return}
+  download(name.endsWith(".zip")?name:name+".zip",r.blob);const t="Черновик: "+exportSummary(ps.length)+". Файлы: "+r.names.join(", ");msg(t);setIo(t,false)})};
 const CRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
 function crc32(u){let c=0xffffffff;for(let i=0;i<u.length;i++)c=CRC[(c^u[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
 function makeZip(files){const parts=[],cen=[];let off=0;const enc=new TextEncoder();
