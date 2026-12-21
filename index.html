@@ -38,6 +38,10 @@ button.draft{background:#4a4a4a;border-style:dashed}
 #warnAck[hidden]{display:none}
 #cmpBtn.on{background:#7a5cff;border-color:#7a5cff}
 #cmpLegend{font-size:12px;color:#c9bcff;line-height:1.3}
+#sourceArea{margin:8px 0;padding:9px;background:#17374a;border-radius:8px}
+#sourceCrop{position:static;width:100%;height:auto;max-height:210px;object-fit:contain;margin:6px 0}
+#sourceValue{min-width:0;width:45%;font-size:18px;border-radius:8px;padding:6px}
+#sourceNote{font-size:15px;line-height:1.35}
 </style></head><body>
 <div id="app">
 <div id="side">
@@ -46,6 +50,11 @@ button.draft{background:#4a4a4a;border-style:dashed}
  <select id="plan"></select>
  <div class="row"><button id="prev">◀ Пред.</button><button id="next">След. ▶</button></div>
  <h3>Проверка геометрии</h3>
+ <div id="sourceArea" hidden>
+ <div id="sourceNote" role="status"></div>
+ <canvas id="sourceCrop" aria-label="Фрагмент исходного плана"></canvas>
+ <form class="row" id="sourceForm"><input id="sourceValue" aria-label="Площадь на чертеже в м²" inputmode="decimal" autocomplete="off" placeholder="м²" required><button class="on">Сверить</button></form>
+ </div>
  <div id="geom"><div id="geomBadge">Откройте план</div><div id="geomNote"></div><div id="geomList"></div>
  <label class="chk" id="warnAck" hidden><input type="checkbox" id="warnAckBox"> Я разобрал(а) все предупреждения и сверил(а) их с картинкой</label>
  <div id="geomLegend">Нажмите на замечание — план приблизится к этому месту. <span style="color:#ff9500">Оранжевая</span> линия — как сейчас, <span style="color:#0a84ff">синяя</span> — где должна быть граница. Проверка ничего не исправляет сама.</div></div>
@@ -117,7 +126,8 @@ $("fi").onchange=async e=>{const fs=[...e.target.files];e.target.value="";const 
  msg("Загружено файлов: "+n)};
 async function addFile(path,blob){const base=path.split("/").pop();if(!base||base.startsWith("."))return 0;const low=base.toLowerCase();
  if(/\.(jpe?g|png)$/.test(low)){const b=blob instanceof Blob?blob:new Blob([blob],{type:low.endsWith("png")?"image/png":"image/jpeg"});if(imgs[base])try{URL.revokeObjectURL(imgs[base])}catch(_){}imgs[base]=URL.createObjectURL(b);
-  for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base){p.img=null;p.pix=null;loadImg(p)}return 1}
+  for(const p of Object.values(plans))if(p.json.imagePath.split("/").pop()==base){p.img=null;p.pix=null;p.sources=null;if(p===cur)$("sourceValue").value="";p.ack=null;p.appr=null;
+    setCheckedFlag(p,false);p.apprNote="Картинка загружена заново. Проверьте план ещё раз.";loadImg(p)}return 1}
  if(low.endsWith(".json")&&low!="sources.json"&&low!="raw.json"){const text=blob instanceof Blob?await blob.text():new TextDecoder().decode(blob);
   let j;try{j=JSON.parse(text)}catch(e){return 0}if(!j||!Array.isArray(j.shapes)||!("imagePath" in j))return 0;
   const name=base.replace(/\.json$/i,"");const p={name,file:base,orig:text,json:j,img:null,undo:[],dirty:false,fileJson:j};
@@ -134,19 +144,61 @@ function initApproval(p){p.appr=null;p.apprNote="";p.ack=null;
  p.loaded=JSON.parse(JSON.stringify((p.fileJson||p.json).shapes||[]));
  if(p.dirty&&p.fileJson&&isChecked(p)&&G.fingerprint(p.fileJson)!==G.fingerprint(p.json)){setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: восстановленная работа отличается от файла. Проверьте план снова.";return}
  if(isChecked(p)){const rep=G.check(p.json);
-  if(rep.errors){setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята при открытии: проверка геометрии нашла ошибок — "+rep.errors+"."}
+  if(rep.errors){setCheckedFlag(p,false);p.appr=null;p.apprNote="Галочка «План проверен» снята при открытии: проверка геометрии нашла ошибок — "+rep.errors+"."}
   else p.appr=G.fingerprint(p.json)}}
 function syncApproval(p){if(!p)return false;
  if(!isChecked(p)){if(p.appr&&p.apprNote&&G.fingerprint(p.json)===p.appr){setCheckedFlag(p,true);p.apprNote="";if(p===cur)$("checked").checked=true}return false}
  if(p.appr&&G.fingerprint(p.json)===p.appr)return false;
  setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: после проверки план был изменён. Проверьте его снова.";
  if(p===cur)$("checked").checked=false;return true}
-function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{p.img=im;p.pix=null;if(isChecked(p))enforceVerifiedState(p);refreshList();if(cur===p){$("checked").checked=isChecked(cur);fit();}scheduleCheck();};im.src=u}
+function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{if(imgs[p.json.imagePath.split("/").pop()]!==u)return;p.img=im;p.pix=null;if(isChecked(p))enforceVerifiedState(p);refreshList();if(cur===p){$("checked").checked=isChecked(cur);fit();}scheduleCheck();};im.src=u}
 const IC=window.KvadrixImageCheck;
 function pixelsOf(p){if(!p||!p.img)return null;if(p.pix)return p.pix;
  const w=p.img.naturalWidth,h=p.img.naturalHeight;const c=document.createElement("canvas");c.width=w;c.height=h;const x=c.getContext("2d",{willReadFrequently:true});x.drawImage(p.img,0,0);
  try{p.pix=IC.makeImage(w,h,x.getImageData(0,0,w,h).data)}catch(e){p.pix=null}return p.pix}
 /* Full check = geometry controller + independent comparison with the original image pixels + completeness/image guards. */
+// Keep independent readings in memory only. Never infer them from the annotation.
+function sourceRooms(p){
+ const rooms=[];
+ p.json.shapes.forEach((s,i)=>{
+  if(s.label!=="room")return;
+  const a=G.parseRoomArea(s.description);
+  if(!a||!(a.value>0)||!Array.isArray(s.points)||!s.points.length||!s.points.every(q=>Array.isArray(q)&&q.length===2&&q.every(Number.isFinite)))return;
+  const old=p.loaded[i], prior=old?.label==="room"?G.parseRoomArea(old.description):null;
+  const key=JSON.stringify([i,s.points,a.value]);
+  const size=Math.abs(area(s));
+  rooms.push({i,key,size,value:a.value,changed:prior?.value!==a.value});
+ });
+ rooms.sort((a,b)=>b.size-a.size);
+ return rooms.filter((r,i)=>(!i||r.changed)&&!p.sources?.has(r.key));
+}
+function showSource(p){
+ const rooms=p.img?sourceRooms(p):[], r=rooms[0], box=$("sourceArea");
+ box.hidden=!r;
+ if(!r||box.plan!==p||box.key!==r?.key)$("sourceValue").value="";
+ box.plan=p;box.key=r?.key;
+ if(!r)return;
+ const poly=pts(p.json.shapes[r.i]),xs=poly.map(q=>q[0]),ys=poly.map(q=>q[1]);
+ const x=Math.min(...xs),y=Math.min(...ys),w=Math.max(...xs)-x,h=Math.max(...ys)-y;
+ const c=$("sourceCrop"),k=Math.min(1,900/Math.max(1,w,h));
+ c.width=Math.max(1,w*k);c.height=Math.max(1,h*k);
+ const g=c.getContext("2d");g.fillStyle="white";g.fillRect(0,0,c.width,c.height);
+ g.drawImage(p.img,x,y,w,h,0,0,c.width,c.height);
+ $("sourceNote").textContent="Введите площадь с чертежа в м². Осталось сверить "+rooms.length+".";
+}
+$("sourceForm").onsubmit=e=>{
+ e.preventDefault();
+ if(!cur||!cur.img)return;
+ const r=sourceRooms(cur)[0],box=$("sourceArea");
+ if(!r||box.plan!==cur||box.key!==r.key)return renderGeom();
+ const input=$("sourceValue"),v=input.value.trim().replace(",",".");
+ if(!/^\d+(?:\.\d+)?$/.test(v)||Number(v)!==r.value){
+  $("sourceNote").textContent="Цифры не совпали. Проверьте подпись выделенной комнаты и число на чертеже.";
+  setMode("sel");sel=r.i;selV=-1;fit();ui();input.select();return;
+ }
+ (cur.sources??=new Set()).add(r.key);
+ renderGeom();msg("Площадь совпала");
+};
 function fullCheck(p){const rep=G.check(p.json);
  const add=(severity,code,message)=>rep.issues.unshift({severity,code,message});
  if(!p.img)add("error","NO_IMAGE","Нет исходной картинки плана (файл "+((p.json&&p.json.imagePath)||"?")+"). Без картинки план нельзя сверить с чертежом — откройте картинку вместе с JSON.");
@@ -154,6 +206,7 @@ function fullCheck(p){const rep=G.check(p.json);
   if(!px)add("error","NO_IMAGE","Не удалось прочитать пиксели исходной картинки.");
   else{let r;try{r=IC.checkImage(p.json,px)}catch(e){r={issues:[{severity:"review",code:"IMG_INTERNAL",message:"Сверка с картинкой не выполнена: "+e.message}]}}
    rep.imageStats=r.stats;rep.issues=IC.refineArchitecturalLines(p.json,rep.issues,px);const mo=IC.detectMissedOpenings(p.json,rep.issues,px);rep.issues=rep.issues.concat(mo,r.issues)}}
+ if(p.img&&sourceRooms(p).length)add("error","SOURCE_AREA","Сверьте площадь с исходным чертежом в поле выше.");
  rep.errors=rep.issues.filter(x=>x.severity==="error").length;rep.warnings=rep.issues.filter(x=>x.severity==="warning").length;rep.review=rep.issues.filter(x=>x.severity==="review").length;
  const order={error:0,warning:1,review:2};rep.issues=rep.issues.map((x,i)=>[x,i]).sort((a,b)=>(order[a[0].severity]-order[b[0].severity])||(a[1]-b[1])).map(x=>x[0]);
  rep.status=rep.errors?"error":rep.warnings?"warning":rep.review?"review":"ok";
@@ -173,7 +226,7 @@ function refreshList(){const s=$("plan");const ks=Object.keys(plans).sort((a,b)=
 $("plan").onchange=e=>openPlan(e.target.value);
 function step(d){const ks=[...$("plan").options].map(o=>o.value);const i=ks.indexOf(cur&&cur.name);const k=ks[i+d];if(k)openPlan(k)}
 $("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
-function openPlan(k){cur=plans[k];sel=-1;selV=-1;draft=null;geomActive=null;syncApproval(cur);refreshList();$("checked").checked=isChecked(cur);fit();ui();scheduleCheck()}
+function openPlan(k){abortActiveDrag();cur=plans[k];sel=-1;selV=-1;draft=null;geomActive=null;syncApproval(cur);refreshList();$("checked").checked=isChecked(cur);fit();ui();renderGeom()}
 
 /* ---------- Geometry helpers ---------- */
 const shapes=()=>cur?cur.json.shapes:[];
@@ -220,6 +273,7 @@ function setDesc(s,v){if("description" in s){s.description=v;return}
  for(const k of Object.keys(s))delete s[k];Object.assign(s,o)}
 $("checked").onchange=e=>{if(!cur)return;snap();
  if(e.target.checked){const rep=fullCheck(cur);
+  if(rep.issues.some(i=>i.code==="SOURCE_AREA")){e.target.checked=false;cur.undo.pop();renderGeom();$("sourceArea").scrollIntoView({block:"center"});$("sourceValue").focus();return}
   if(rep.errors){e.target.checked=false;cur.undo.pop();alert("Нельзя отметить «План проверен»: проверка нашла ошибок — "+rep.errors+".\nИсправьте красные пункты в списке «Проверка геометрии» (нажмите на пункт, чтобы увидеть место).");renderGeom();return}
   if(!rep.acked){e.target.checked=false;cur.undo.pop();alert("Нельзя отметить «План проверен»: есть предупреждения — "+rep.warnings+".\nРазберите каждое предупреждение (нажмите на него, чтобы увидеть место) и поставьте галочку «Я разобрал(а) все предупреждения».");renderGeom();return}
   setCheckedFlag(cur,true);cur.appr=G.fingerprint(cur.json);cur.apprNote=""}
@@ -242,7 +296,7 @@ function enforceVerifiedState(p){if(!p)return {ok:false,rep:null,stripped:false}
  syncApproval(p);if(!isChecked(p))return {ok:false,rep:null,stripped:false};
  const rep=fullCheck(p);
  if(isChecked(p)&&(rep.errors||!rep.acked)){
-  setCheckedFlag(p,false);
+  setCheckedFlag(p,false);p.appr=null;
   p.apprNote=rep.errors?"Галочка «План проверен» снята: проверка нашла ошибок — "+rep.errors+".":"Галочка «План проверен» снята: предупреждения ("+rep.warnings+") не разобраны.";
   if(p===cur){$("checked").checked=false;refreshList();renderGeom()}
   return {ok:false,rep,stripped:true}}
@@ -259,7 +313,7 @@ function verifiedGate(){// fresh re-check of every ticked plan; never trusts the
  for(const p of Object.values(plans)){if(!isChecked(p))continue;
   if(syncApproval(p)){bad.push(p.file+": план изменён после проверки");continue}
   const rep=fullCheck(p);
-  if(rep.errors){setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: проверка нашла ошибок — "+rep.errors+".";bad.push(p.file+": ошибок — "+rep.errors);continue}
+  if(rep.errors){setCheckedFlag(p,false);p.appr=null;p.apprNote="Галочка «План проверен» снята: проверка нашла ошибок — "+rep.errors+".";bad.push(p.file+": ошибок — "+rep.errors);continue}
   if(!rep.acked){bad.push(p.file+": есть предупреждения ("+rep.warnings+"), они не разобраны — откройте план и подтвердите разбор предупреждений");continue}
   ok.push(p)}
  if(bad.length&&cur){$("checked").checked=isChecked(cur);refreshList();renderGeom()}
@@ -372,7 +426,7 @@ function doGesture(){const[a,b]=[...P.values()].map(v=>v.p);const g=gesture;
  view.s=s;view.x=m1[0]-ix*s;view.y=m1[1]-iy*s;redraw()}
 cv.addEventListener("wheel",e=>{e.preventDefault();const[sx,sy]=sp(e);if(e.ctrlKey||true){const f=Math.exp(-e.deltaY*0.002);const[ix,iy]=toImg(sx,sy);view.s*=f;view.x=sx-ix*view.s;view.y=sy-iy*view.s;redraw()}},{passive:false});
 document.addEventListener("gesturestart",e=>e.preventDefault());
-document.addEventListener("keydown",e=>{if(document.activeElement===$("desc"))return;if((e.metaKey||e.ctrlKey)&&e.key==="z"){$("undo").click();e.preventDefault()}else if(e.key==="Delete"||e.key==="Backspace")$("delS").click();else if(e.key==="Enter")finishPoly();else if(e.key==="Escape"){draft=null;redraw()}});
+document.addEventListener("keydown",e=>{if(e.target.matches?.("input,textarea,select"))return;if((e.metaKey||e.ctrlKey)&&e.key==="z"){$("undo").click();e.preventDefault()}else if(e.key==="Delete"||e.key==="Backspace")$("delS").click();else if(e.key==="Enter")finishPoly();else if(e.key==="Escape"){draft=null;redraw()}});
 resize();ui();
 /* ---------- Live geometry check panel ---------- */
 let geomActive=null,geomTimer=0,geomReport=null,geomFor=null;
@@ -380,7 +434,7 @@ function scheduleCheck(){clearTimeout(geomTimer);geomTimer=setTimeout(renderGeom
 const SEV_RU={error:"Ошибка",warning:"Предупреждение",review:"Сверить с картинкой"};
 function renderGeom(){clearTimeout(geomTimer);const badge=$("geomBadge"),list=$("geomList"),note=$("geomNote");
  if(!cur){badge.className="";badge.textContent="Откройте план";list.innerHTML="";note.textContent="";geomReport=null;return}
- geomReport=fullCheck(cur);geomFor=cur;const r=geomReport;
+ showSource(cur);geomReport=fullCheck(cur);geomFor=cur;const r=geomReport;
  const parts=[];if(r.errors)parts.push("ошибок: "+r.errors);if(r.warnings)parts.push("предупреждений: "+r.warnings);if(r.review)parts.push("сверить: "+r.review);
  badge.className=r.status;
  badge.textContent=r.status==="error"?"⛔ "+parts.join(", ")+". Архив проверенных будет закрыт.":r.status==="warning"?"⚠️ Ошибок нет, "+parts.join(", "):r.status==="review"?"ℹ️ Ошибок нет, сверить с картинкой: "+r.review:"✅ Ошибок геометрии нет";
@@ -393,7 +447,7 @@ function renderGeom(){clearTimeout(geomTimer);const badge=$("geomBadge"),list=$(
  if(r.needsAck&&!r.acked&&!r.errors)badge.textContent+=". Чтобы отметить план проверенным, разберите предупреждения и поставьте галочку ниже.";
  cmpBtnUpdate();
  redraw()}
-function focusIssue(i){if(!geomReport||geomFor!==cur)renderGeom();const it=geomReport.issues[i];if(!it)return;
+function focusIssue(i){if(!geomReport||geomFor!==cur)renderGeom();const it=geomReport.issues[i];if(!it)return;if(it.code==="SOURCE_AREA"){$("sourceValue").focus();return}
  geomActive={plan:cur,i,it};setMode("sel");
  const ptsA=[it.point,it.target].filter(q=>Array.isArray(q)&&q.every(Number.isFinite));
  if(it.segment)for(const q of it.segment)if(Array.isArray(q))ptsA.push(q);
