@@ -1,6 +1,7 @@
 """Browser checks of image-pixel verification, completeness guards and open-zone handling.
 Run: python3 tests/pixel_browser_test.py   (needs playwright + Google Chrome or Playwright Chromium)"""
-import json, os, copy, tempfile, threading, http.server, functools
+import json, os, copy, tempfile, threading, http.server, functools, zipfile
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -161,6 +162,66 @@ def run(pw, label, viewport, touch):
     pg = ctx.new_page()
     r = open_plan(pg, port, [P("synthetic_openzone.json"), P("synthetic_openzone.png")])
     check(f"[{label}] open-zone boundary (synthetic) not blocked", r["errors"] == 0 and "r:OPEN_ZONE" in r["codes"], r)
+    pg.close()
+
+    # white image of same size as n01 -> IMG_UNCONFIRMED, tick stripped, single JSON saves checked_by_human=false
+    wdir = os.path.join(TMP, "white_case_" + label); os.makedirs(wdir, exist_ok=True)
+    wimg = os.path.join(wdir, "n01.png")
+    im0 = Image.open(n01img)
+    Image.new("RGB", im0.size, (255, 255, 255)).save(wimg)
+    pg = ctx.new_page()
+    r = open_plan(pg, port, [P("n01_corrected.json"), wimg])
+    check(f"[{label}] white image blocked (IMG_UNCONFIRMED)", r["errors"] >= 1 and "e:IMG_UNCONFIRMED" in r["codes"], r)
+    check(f"[{label}] white image strips checked_by_human on load", not pg.evaluate("()=>!!__kv.cur.json.flags.checked_by_human"))
+    dl, dg = downloads(pg, lambda: pg.click("#save"))
+    saved_white = json.load(open(dl[0].path(), encoding="utf8")) if dl else None
+    check(f"[{label}] white image single JSON save has checked_by_human=false", bool(saved_white) and saved_white.get("flags", {}).get("checked_by_human") is False, saved_white and saved_white.get("flags"))
+    pg.close()
+
+    # swapped plan image (n01.json + n02.png) -> IMG_UNCONFIRMED
+    sdir = os.path.join(TMP, "swap_case_" + label); os.makedirs(sdir, exist_ok=True)
+    simg = os.path.join(sdir, "n01.png")
+    Image.open(P("n02.png")).save(simg)
+    pg = ctx.new_page()
+    r = open_plan(pg, port, [P("n01_corrected.json"), simg])
+    check(f"[{label}] swapped plan image blocked (IMG_UNCONFIRMED)", r["errors"] >= 1 and "e:IMG_UNCONFIRMED" in r["codes"], r)
+    pg.close()
+
+    # deleted interior door in n01 -> MISSING_DOOR
+    pg = ctx.new_page()
+    def del_shape(idx):
+        def f(j): j["shapes"].pop(idx)
+        return f
+    p_dd = save(mutated("n01_corrected.json", del_shape(11)), "n01_del_door11_" + label, "n01.png")
+    r = open_plan(pg, port, [p_dd, n01img])
+    check(f"[{label}] deleted interior door blocked (MISSING_DOOR)", r["errors"] >= 1 and "e:MISSING_DOOR" in r["codes"], r)
+    pg.close()
+
+    # deleted window in n01 -> MISSING_WINDOW
+    pg = ctx.new_page()
+    p_dw = save(mutated("n01_corrected.json", del_shape(3)), "n01_del_win3_" + label, "n01.png")
+    r = open_plan(pg, port, [p_dw, n01img])
+    check(f"[{label}] deleted window blocked (MISSING_WINDOW)", r["errors"] >= 1 and "e:MISSING_WINDOW" in r["codes"], r)
+    pg.close()
+
+    # single JSON save & draft ZIP without source image -> checked_by_human MUST be false
+    pg = ctx.new_page()
+    r = open_plan(pg, port, [P("n01_corrected.json")])
+    dl, dg = downloads(pg, lambda: pg.click("#save"))
+    saved_noimg = json.load(open(dl[0].path(), encoding="utf8")) if dl else None
+    check(f"[{label}] single JSON save without image forces checked_by_human=false", bool(saved_noimg) and saved_noimg.get("flags", {}).get("checked_by_human") is False, saved_noimg and saved_noimg.get("flags"))
+    dl2, dg2 = downloads(pg, lambda: pg.click("#zipDraft"))
+    draft_noimg = json.loads(zipfile.ZipFile(dl2[0].path()).read("n01_corrected.json").decode("utf8")) if dl2 else None
+    check(f"[{label}] draft ZIP without image forces checked_by_human=false", bool(draft_noimg) and draft_noimg.get("flags", {}).get("checked_by_human") is False, draft_noimg and draft_noimg.get("flags"))
+    pg.close()
+
+    # single JSON save with blocking error (shifted +10 px) -> checked_by_human MUST be false
+    pg = ctx.new_page()
+    p_s10 = save(mutated("n01_corrected.json", shift_all(10, 0)), "n01_save_shift10_" + label, "n01.png")
+    r = open_plan(pg, port, [p_s10, n01img])
+    dl, dg = downloads(pg, lambda: pg.click("#save"))
+    saved_err = json.load(open(dl[0].path(), encoding="utf8")) if dl else None
+    check(f"[{label}] single JSON save with IMG_SHIFT forces checked_by_human=false", bool(saved_err) and saved_err.get("flags", {}).get("checked_by_human") is False, saved_err and saved_err.get("flags"))
     pg.close()
 
     check(f"[{label}] no page errors", not errs, errs)

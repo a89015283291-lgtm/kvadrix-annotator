@@ -9,7 +9,7 @@
    room edges shared by two rooms (open-zone / virtual boundaries), outer edges of balconies/terraces (-> note). */
 (function(root,factory){const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;else root.KvadrixImageCheck=api})(typeof globalThis!=='undefined'?globalThis:this,()=>{
 "use strict";
-const NEAR=3.5, FAR=25, STEP_OFF=0.5, MIN_LEN=20, MIN_SAMPLES=8, PEAK_MIN=6, PEAK_REL=0.35;
+const NEAR=3.5, FAR=25, STEP_OFF=0.5, MIN_LEN=20, MIN_SAMPLES=8, PEAK_MIN=6, PEAK_REL=0.35, MIN_ALIGNED_FRAC=0.70;
 const OFFS=[];for(let o=-28;o<=28.0001;o+=STEP_OFF)OFFS.push(Math.round(o*10)/10);
 const OUTER_ZONE=/балкон|лоджи|террас|переход|проход|галере/i;
 
@@ -117,8 +117,122 @@ function checkImage(j,img){
    else{stats.shifted++;issues.push(Object.assign({severity:"error",code:"IMG_SHIFT",message:what+" не лежит на линии чертежа: настоящая линия на картинке в "+Math.abs(off).toFixed(1)+" px (синяя). Передвиньте оранжевую линию на синюю."},base))}
   }
  }
+ stats.alignedFrac=stats.checked?Math.round(1000*stats.aligned/stats.checked)/1000:0;
+ if(stats.checked===0){
+  issues.unshift({severity:"error",code:"IMG_UNCONFIRMED",message:"Не удалось подтвердить разметку по картинке: нет достаточно длинных проверяемых границ."});
+ }else if(stats.aligned===0||stats.aligned/stats.checked<MIN_ALIGNED_FRAC){
+  const pct=Math.round(100*stats.aligned/stats.checked);
+  issues.unshift({severity:"error",code:"IMG_UNCONFIRMED",message:"Чертёж не подтверждает разметку: с картинкой совпало только "+stats.aligned+" из "+stats.checked+" проверенных границ ("+pct+"%). Возможно, открыта пустая, слишком бледная или чужая картинка плана."});
+ }
  stats.ms=Date.now()-t0;
  return {issues,stats};
 }
-return {checkImage,makeImage,grayFromRGBA,refineArchitecturalLines,NEAR,FAR};
+
+/* Missed doors & windows:
+   When a room boundary crosses an unannotated gap between two collinear walls (walls continuing on the same axis
+   at 6 px and 18 px beyond both ends of the gap):
+   - If the boundary runs along the wall midline (door convention) or a door leaf/arc is visible outside the walls -> MISSING_DOOR.
+   - Else if it is an exterior/unshared boundary with dark window-frame lines inside the wall band -> MISSING_WINDOW.
+   Genuine open zones (P, U, etc.) do not sit between two collinear wall jambs, so they remain non-blocking OPEN_ZONE notes. */
+function mergeCollinearSegs(items){
+ const byRoom=new Map();
+ for(const it of items){if(!it.segment)continue;if(!byRoom.has(it.shape))byRoom.set(it.shape,[]);byRoom.get(it.shape).push(it)}
+ const out=[];
+ for(const [ri,list] of byRoom){
+  const used=new Set();
+  for(let i=0;i<list.length;i++){
+   if(used.has(i))continue;used.add(i);
+   let a=list[i].segment[0].slice(), b=list[i].segment[1].slice();
+   const group=[list[i]];let changed=true;
+   while(changed){
+    changed=false;const L=Math.hypot(b[0]-a[0],b[1]-a[1]);if(L<1)break;
+    const ux=(b[0]-a[0])/L,uy=(b[1]-a[1])/L;
+    for(let k=0;k<list.length;k++){
+     if(used.has(k))continue;
+     const c=list[k].segment[0],d=list[k].segment[1],L2=Math.hypot(d[0]-c[0],d[1]-c[1]);if(L2<1)continue;
+     const u2x=(d[0]-c[0])/L2,u2y=(d[1]-c[1])/L2;if(Math.abs(ux*u2x+uy*u2y)<0.96)continue;
+     if(Math.hypot(b[0]-c[0],b[1]-c[1])<=6){b=d.slice();used.add(k);group.push(list[k]);changed=true}
+     else if(Math.hypot(b[0]-d[0],b[1]-d[1])<=6){b=c.slice();used.add(k);group.push(list[k]);changed=true}
+     else if(Math.hypot(a[0]-d[0],a[1]-d[1])<=6){a=c.slice();used.add(k);group.push(list[k]);changed=true}
+     else if(Math.hypot(a[0]-c[0],a[1]-c[1])<=6){a=d.slice();used.add(k);group.push(list[k]);changed=true}
+    }
+   }
+   out.push({shape:ri,seg:[a,b],items:group});
+  }
+ }
+ return out;
+}
+function detectMissedOpenings(j,issues,img){
+ if(!j||!Array.isArray(j.shapes)||!Array.isArray(issues)||!img||!img.gray)return [];
+ const walls=[];
+ for(const s of j.shapes){if(s&&s.label==="wall"&&Array.isArray(s.points)&&s.points.length>=2){const p=polyOf(s);if(p.length>=3)walls.push(p)}}
+ if(!walls.length)return [];
+ const cand=issues.filter(x=>["OPEN_ZONE","ARCH_LINE","ROOM_WALL"].includes(x.code)&&x.segment&&x.deviationPx>6);
+ if(!cand.length)return [];
+ const merged=mergeCollinearSegs(cand);
+ const W=img.width,H=img.height,g=img.gray;
+ const sx=j.imageWidth>0?W/j.imageWidth:1, sy=j.imageHeight>0?H/j.imageHeight:1;
+ const seen=[], out=[];
+ function wallBandAt(px,py,dx,dy,nx,ny,dist){
+  const qx=px+dx*dist,qy=py+dy*dist;let lo=null,hi=null;
+  for(let off=-50;off<=50;off+=1){const rx=qx+nx*off,ry=qy+ny*off;if(walls.some(w=>inside(rx,ry,w))){if(lo===null)lo=off;hi=off}}
+  return lo===null?null:[lo,hi];
+ }
+ for(const m of merged){
+  const [a,b]=m.seg, L=Math.hypot(b[0]-a[0],b[1]-a[1]);
+  if(L<16||L>350)continue;
+  const ux=(b[0]-a[0])/L,uy=(b[1]-a[1])/L,nx=-uy,ny=ux;
+  const da=Math.min(...walls.map(w=>dPoly(a[0],a[1],w)));
+  const db=Math.min(...walls.map(w=>dPoly(b[0],b[1],w)));
+  if(da>6||db>6)continue;
+  const bA6=wallBandAt(a[0],a[1],-ux,-uy,nx,ny,6), bB6=wallBandAt(b[0],b[1],ux,uy,nx,ny,6);
+  const bA18=wallBandAt(a[0],a[1],-ux,-uy,nx,ny,18), bB18=wallBandAt(b[0],b[1],ux,uy,nx,ny,18);
+  if(!bA6||!bB6||!bA18||!bB18)continue;
+  const ov6=Math.max(0,Math.min(bA6[1],bB6[1])-Math.max(bA6[0],bB6[0]));
+  const ov18=Math.max(0,Math.min(bA18[1],bB18[1])-Math.max(bA18[0],bB18[0]));
+  if(ov6<8||ov18<8)continue;
+  const bandLo=Math.max(bA6[0],bB6[0]), bandHi=Math.min(bA6[1],bB6[1]);
+  const bandMid=(bandLo+bandHi)/2, bandThick=bandHi-bandLo;
+  const onMidline=bandLo<-2&&bandHi>2;
+  const isShared=m.items.some(x=>x.code==="OPEN_ZONE");
+  let gapInk=0,gapN=0;
+  for(let t=4;t<=L-4;t+=2){
+   let minV=255;
+   for(let o=bandLo-2;o<=bandHi+2;o+=2)minV=Math.min(minV,bilinear(g,W,H,(a[0]+ux*t+nx*o)*sx,(a[1]+uy*t+ny*o)*sy));
+   gapN++;if(minV<180)gapInk++;
+  }
+  const ink=gapN?gapInk/gapN:0;
+  let leafBest=0;
+  for(const endPt of [a,b]){
+   for(const side of [-1,1]){
+    let dark=0,tot=0;const r0=bandThick*0.5+4,r1=bandThick*0.5+Math.min(L*0.85,160);
+    for(let r=r0;r<=r1;r+=3){
+     let minV=255,anyFree=false;
+     for(let du=-8;du<=8;du+=2){
+      const x=endPt[0]+ux*du+nx*(bandMid+side*r), y=endPt[1]+uy*du+ny*(bandMid+side*r);
+      if(walls.some(w=>inside(x,y,w)||dPoly(x,y,w)<=3))continue;
+      anyFree=true;minV=Math.min(minV,bilinear(g,W,H,x*sx,y*sy));
+     }
+     if(anyFree){tot++;if(minV<190)dark++}
+    }
+    if(tot>=5)leafBest=Math.max(leafBest,dark/tot);
+   }
+  }
+  const mx=(a[0]+b[0])/2, my=(a[1]+b[1])/2;
+  if(seen.some(p=>Math.hypot(p[0]-mx,p[1]-my)<20))continue;
+  const room=j.shapes[m.shape];
+  const rname=(room&&room.description)||"помещение";
+  if(onMidline||leafBest>=0.70){
+   seen.push([mx,my]);
+   out.push({severity:"error",code:"MISSING_DOOR",shape:m.shape,segment:[a,b],point:[mx,my],deviationPx:Math.round(L*10)/10,
+    message:"Похоже, пропущена дверь у «"+rname+"»: граница проходит через разрыв между соосными стенами ("+Math.round(L)+" px), но дверь не размечена. Добавьте дверь на этом участке или проверьте чертёж."});
+  }else if(!isShared&&ink>=0.65){
+   seen.push([mx,my]);
+   out.push({severity:"error",code:"MISSING_WINDOW",shape:m.shape,segment:[a,b],point:[mx,my],deviationPx:Math.round(L*10)/10,
+    message:"Похоже, пропущено окно у «"+rname+"»: граница проходит через разрыв между соосными стенами ("+Math.round(L)+" px) по линиям проёма на чертеже, но окно не размечено. Добавьте окно на этом участке."});
+  }
+ }
+ return out;
+}
+return {checkImage,makeImage,grayFromRGBA,refineArchitecturalLines,detectMissedOpenings,NEAR,FAR,MIN_ALIGNED_FRAC};
 });

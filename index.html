@@ -138,7 +138,7 @@ function syncApproval(p){if(!p)return false;
  if(p.appr&&G.fingerprint(p.json)===p.appr)return false;
  setCheckedFlag(p,false);p.apprNote="Галочка «План проверен» снята: после проверки план был изменён. Проверьте его снова.";
  if(p===cur)$("checked").checked=false;return true}
-function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{p.img=im;p.pix=null;refreshList();if(cur===p){fit();}scheduleCheck();};im.src=u}
+function loadImg(p){const u=imgs[p.json.imagePath.split("/").pop()];if(!u)return;const im=new Image();im.onload=()=>{p.img=im;p.pix=null;if(isChecked(p))enforceVerifiedState(p);refreshList();if(cur===p){$("checked").checked=isChecked(cur);fit();}scheduleCheck();};im.src=u}
 const IC=window.KvadrixImageCheck;
 function pixelsOf(p){if(!p||!p.img)return null;if(p.pix)return p.pix;
  const w=p.img.naturalWidth,h=p.img.naturalHeight;const c=document.createElement("canvas");c.width=w;c.height=h;const x=c.getContext("2d",{willReadFrequently:true});x.drawImage(p.img,0,0);
@@ -150,7 +150,7 @@ function fullCheck(p){const rep=G.check(p.json);
  else{const px=pixelsOf(p);
   if(!px)add("error","NO_IMAGE","Не удалось прочитать пиксели исходной картинки.");
   else{let r;try{r=IC.checkImage(p.json,px)}catch(e){r={issues:[{severity:"review",code:"IMG_INTERNAL",message:"Сверка с картинкой не выполнена: "+e.message}]}}
-   rep.imageStats=r.stats;rep.issues=IC.refineArchitecturalLines(p.json,rep.issues,px);rep.issues=rep.issues.concat(r.issues)}}
+   rep.imageStats=r.stats;rep.issues=IC.refineArchitecturalLines(p.json,rep.issues,px);const mo=IC.detectMissedOpenings(p.json,rep.issues,px);rep.issues=rep.issues.concat(mo,r.issues)}}
  rep.errors=rep.issues.filter(x=>x.severity==="error").length;rep.warnings=rep.issues.filter(x=>x.severity==="warning").length;rep.review=rep.issues.filter(x=>x.severity==="review").length;
  const order={error:0,warning:1,review:2};rep.issues=rep.issues.map((x,i)=>[x,i]).sort((a,b)=>(order[a[0].severity]-order[b[0].severity])||(a[1]-b[1])).map(x=>x[0]);
  rep.status=rep.errors?"error":rep.warnings?"warning":rep.review?"review":"ok";
@@ -232,9 +232,23 @@ function exportText(p){// keep the untouched "kvadrix" block byte-for-byte (floa
  const o=p.json;let raw=null;try{raw=rawValue(p.orig,"kvadrix");if(raw&&JSON.stringify(JSON.parse(raw))!==JSON.stringify(o.kvadrix))raw=null}catch(e){raw=null}
  if(!raw)return py(o);return"{"+Object.keys(o).map(k=>pyStr(k)+": "+(k==="kvadrix"?raw:py(o[k]))).join(", ")+"}"}
 function download(name,blob){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},4000)}
-$("save").onclick=async()=>{if(!cur)return;const t=exportText(cur);const f=new File([t],cur.file,{type:"application/json"});
- if(!cur.json.flags||!cur.json.flags.checked_by_human)msg("Внимание: не стоит галочка «План проверен»");
- download(cur.file,f);msg("Сохранено: "+cur.file+" (в «Загрузки»)")};
+/* Unified rule for all save/export formats: a plan that fails fullCheck (missing image, blocking error, or unacknowledged warnings) can never keep checked_by_human=true. */
+function enforceVerifiedState(p){if(!p)return {ok:false,rep:null,stripped:false};
+ syncApproval(p);if(!isChecked(p))return {ok:false,rep:null,stripped:false};
+ const rep=fullCheck(p);
+ if(isChecked(p)&&(rep.errors||!rep.acked)){
+  setCheckedFlag(p,false);
+  p.apprNote=rep.errors?"Галочка «План проверен» снята: проверка нашла ошибок — "+rep.errors+".":"Галочка «План проверен» снята: предупреждения ("+rep.warnings+") не разобраны.";
+  if(p===cur){$("checked").checked=false;refreshList();renderGeom()}
+  return {ok:false,rep,stripped:true}}
+ return {ok:isChecked(p)&&!rep.errors&&rep.acked,rep,stripped:false}}
+$("save").onclick=async()=>{if(!cur)return;
+ const {stripped}=enforceVerifiedState(cur);
+ const t=exportText(cur);const f=new File([t],cur.file,{type:"application/json"});
+ download(cur.file,f);
+ if(stripped)msg("Сохранено как черновик (checked_by_human снята — план не прошёл проверку): "+cur.file);
+ else if(!isChecked(cur))msg("Сохранено без галочки «План проверен»: "+cur.file);
+ else msg("Сохранено: "+cur.file+" (в «Загрузки»)")};
 function verifiedGate(){// fresh re-check of every ticked plan; never trusts the flag or a cached report
  const ok=[],bad=[];
  for(const p of Object.values(plans)){if(!isChecked(p))continue;
@@ -251,6 +265,7 @@ $("zip").onclick=()=>{const {ok,bad}=verifiedGate();
  if(!ok.length)return alert("Нет планов с галочкой «План проверен».");
  const name=prompt("Имя архива:","kvadrix_test.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ok.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("В архиве проверенных планов: "+ok.length)};
 $("zipDraft").onclick=()=>{const ps=Object.values(plans).sort((a,b)=>a.file.localeCompare(b.file,undefined,{numeric:true}));if(!ps.length)return alert("Нет открытых планов.");
+ for(const p of ps)enforceVerifiedState(p);
  const name=prompt("Имя черновика (это НЕ архив проверенных планов):","kvadrix_draft.zip");if(!name)return;download(name.endsWith(".zip")?name:name+".zip",makeZip(ps.map(p=>({name:p.file,data:new TextEncoder().encode(exportText(p))}))));msg("Черновик: планов в архиве — "+ps.length)};
 const CRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
 function crc32(u){let c=0xffffffff;for(let i=0;i<u.length;i++)c=CRC[(c^u[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
